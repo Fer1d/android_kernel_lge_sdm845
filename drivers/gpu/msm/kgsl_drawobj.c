@@ -42,6 +42,9 @@
  */
 static struct kmem_cache *memobjs_cache;
 static struct kmem_cache *sparseobjs_cache;
+static struct kmem_cache *drawobj_cmd_cache;
+static struct kmem_cache *drawobj_sync_cache;
+static struct kmem_cache *drawobj_sparse_cache;
 
 static void free_fence_names(struct kgsl_drawobj_sync *syncobj)
 {
@@ -68,14 +71,14 @@ void kgsl_drawobj_destroy_object(struct kref *kref)
 		syncobj = SYNCOBJ(drawobj);
 		free_fence_names(syncobj);
 		kfree(syncobj->synclist);
-		kfree(syncobj);
+		kmem_cache_free(drawobj_sync_cache, syncobj);
 		break;
 	case CMDOBJ_TYPE:
 	case MARKEROBJ_TYPE:
-		kfree(CMDOBJ(drawobj));
+		kmem_cache_free(drawobj_cmd_cache, CMDOBJ(drawobj));
 		break;
 	case SPARSEOBJ_TYPE:
-		kfree(SPARSEOBJ(drawobj));
+		kmem_cache_free(drawobj_sparse_cache, SPARSEOBJ(drawobj));
 		break;
 	}
 }
@@ -676,10 +679,10 @@ int kgsl_drawobj_cmd_add_ibdesc(struct kgsl_device *device,
 }
 
 static void *_drawobj_create(struct kgsl_device *device,
-	struct kgsl_context *context, unsigned int size,
+	struct kgsl_context *context, struct kmem_cache *cache,
 	unsigned int type)
 {
-	void *obj = kzalloc(size, GFP_KERNEL);
+	void *obj = kmem_cache_zalloc(cache, GFP_KERNEL);
 	struct kgsl_drawobj *drawobj;
 
 	if (obj == NULL)
@@ -690,7 +693,7 @@ static void *_drawobj_create(struct kgsl_device *device,
 	 * during the lifetime of this object
 	 */
 	if (!_kgsl_context_get(context)) {
-		kfree(obj);
+		kmem_cache_free(cache, obj);
 		return ERR_PTR(-ENOENT);
 	}
 
@@ -718,7 +721,7 @@ struct kgsl_drawobj_sparse *kgsl_drawobj_sparse_create(
 		struct kgsl_context *context, unsigned int flags)
 {
 	struct kgsl_drawobj_sparse *sparseobj = _drawobj_create(device,
-		context, sizeof(*sparseobj), SPARSEOBJ_TYPE);
+		context, drawobj_sparse_cache, SPARSEOBJ_TYPE);
 
 	if (!IS_ERR(sparseobj))
 		INIT_LIST_HEAD(&sparseobj->sparselist);
@@ -738,7 +741,7 @@ struct kgsl_drawobj_sync *kgsl_drawobj_sync_create(struct kgsl_device *device,
 		struct kgsl_context *context)
 {
 	struct kgsl_drawobj_sync *syncobj = _drawobj_create(device,
-		context, sizeof(*syncobj), SYNCOBJ_TYPE);
+		context, drawobj_sync_cache, SYNCOBJ_TYPE);
 
 	/* Add a timer to help debug sync deadlocks */
 	if (!IS_ERR(syncobj))
@@ -763,7 +766,7 @@ struct kgsl_drawobj_cmd *kgsl_drawobj_cmd_create(struct kgsl_device *device,
 		unsigned int type)
 {
 	struct kgsl_drawobj_cmd *cmdobj = _drawobj_create(device,
-		context, sizeof(*cmdobj),
+		context, drawobj_cmd_cache,
 		(type & (CMDOBJ_TYPE | MARKEROBJ_TYPE)));
 
 	if (!IS_ERR(cmdobj)) {
@@ -1155,8 +1158,11 @@ int kgsl_drawobj_sync_add_synclist(struct kgsl_device *device,
 
 void kgsl_drawobjs_cache_exit(void)
 {
-	kmem_cache_destroy(memobjs_cache);
+	kmem_cache_destroy(drawobj_sparse_cache);
+	kmem_cache_destroy(drawobj_sync_cache);
+	kmem_cache_destroy(drawobj_cmd_cache);
 	kmem_cache_destroy(sparseobjs_cache);
+	kmem_cache_destroy(memobjs_cache);
 }
 
 int kgsl_drawobjs_cache_init(void)
@@ -1164,7 +1170,13 @@ int kgsl_drawobjs_cache_init(void)
 	memobjs_cache = KMEM_CACHE(kgsl_memobj_node, 0);
 	sparseobjs_cache = KMEM_CACHE(kgsl_sparseobj_node, 0);
 
-	if (!memobjs_cache || !sparseobjs_cache)
+	drawobj_cmd_cache = KMEM_CACHE(kgsl_drawobj_cmd, SLAB_HWCACHE_ALIGN);
+	drawobj_sync_cache = KMEM_CACHE(kgsl_drawobj_sync, SLAB_HWCACHE_ALIGN);
+	drawobj_sparse_cache = KMEM_CACHE(kgsl_drawobj_sparse, SLAB_HWCACHE_ALIGN);
+
+	/* kgsl_core_exit() also releases partially initialized caches. */
+	if (!memobjs_cache || !sparseobjs_cache || !drawobj_cmd_cache ||
+	    !drawobj_sync_cache || !drawobj_sparse_cache)
 		return -ENOMEM;
 
 	return 0;
