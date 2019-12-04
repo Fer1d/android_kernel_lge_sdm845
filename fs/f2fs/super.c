@@ -3724,21 +3724,26 @@ static int __init init_f2fs_fs(void)
 	err = register_shrinker(&f2fs_shrinker_info);
 	if (err)
 		goto free_sysfs;
-	err = register_filesystem(&f2fs_fs_type);
-	if (err)
-		goto free_shrinker;
 	f2fs_create_root_stats();
 	err = f2fs_init_post_read_processing();
 	if (err)
 		goto free_root_stats;
+	err = f2fs_init_bioset();
+	if (err)
+		goto free_post_read;
+	err = register_filesystem(&f2fs_fs_type);
+	if (err)
+		goto free_bioset;
 	f2fs_init_rapid_gc();
 
 	return 0;
 
+free_bioset:
+	f2fs_destroy_bioset();
+free_post_read:
+	f2fs_destroy_post_read_processing();
 free_root_stats:
 	f2fs_destroy_root_stats();
-	unregister_filesystem(&f2fs_fs_type);
-free_shrinker:
 	unregister_shrinker(&f2fs_shrinker_info);
 free_sysfs:
 	f2fs_exit_sysfs();
@@ -3755,15 +3760,17 @@ free_node_manager_caches:
 free_inodecache:
 	destroy_inodecache();
 fail:
+	f2fs_destroy_trace_ios();
 	return err;
 }
 
 static void __exit exit_f2fs_fs(void)
 {
 	f2fs_destroy_rapid_gc();
+	unregister_filesystem(&f2fs_fs_type);
+	f2fs_destroy_bioset();
 	f2fs_destroy_post_read_processing();
 	f2fs_destroy_root_stats();
-	unregister_filesystem(&f2fs_fs_type);
 	unregister_shrinker(&f2fs_shrinker_info);
 	f2fs_exit_sysfs();
 	f2fs_destroy_garbage_collection_cache();

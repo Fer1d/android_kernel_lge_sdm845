@@ -30,6 +30,38 @@
 
 static struct kmem_cache *bio_post_read_ctx_cache;
 static mempool_t *bio_post_read_ctx_pool;
+static struct bio_set *f2fs_bioset;
+
+int __init f2fs_init_bioset(void)
+{
+	/* Checkpoint can hold one unsubmitted bio per log. */
+	f2fs_bioset = bioset_create(NR_CURSEG_TYPE, 0);
+	return f2fs_bioset ? 0 : -ENOMEM;
+}
+
+void f2fs_destroy_bioset(void)
+{
+	bioset_free(f2fs_bioset);
+}
+
+struct bio *f2fs_bio_alloc(struct f2fs_sb_info *sbi, int npages, bool no_fail)
+{
+	struct bio *bio;
+
+	if (no_fail) {
+		bio = bio_alloc_bioset(GFP_NOIO, npages, f2fs_bioset);
+		if (!bio)
+			bio = bio_alloc_bioset(GFP_NOIO | __GFP_NOFAIL,
+						npages, f2fs_bioset);
+		return bio;
+	}
+	if (time_to_inject(sbi, FAULT_ALLOC_BIO)) {
+		f2fs_show_injection_info(FAULT_ALLOC_BIO);
+		return NULL;
+	}
+
+	return bio_alloc_bioset(GFP_KERNEL, npages, f2fs_bioset);
+}
 
 static bool __is_cp_guaranteed(struct page *page)
 {
@@ -3286,7 +3318,7 @@ fail:
 	return -ENOMEM;
 }
 
-void __exit f2fs_destroy_post_read_processing(void)
+void f2fs_destroy_post_read_processing(void)
 {
 	mempool_destroy(bio_post_read_ctx_pool);
 	kmem_cache_destroy(bio_post_read_ctx_cache);
