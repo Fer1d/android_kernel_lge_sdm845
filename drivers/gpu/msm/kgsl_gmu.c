@@ -1318,6 +1318,22 @@ static int gmu_enable_gdsc(struct gmu_device *gmu)
 	return ret;
 }
 
+static bool gmu_cx_is_on(struct gmu_device *gmu)
+{
+	struct kgsl_device *device = container_of(gmu, struct kgsl_device, gmu);
+	struct adreno_gpudev *gpudev = ADRENO_GPU_DEVICE(ADRENO_DEVICE(device));
+	int ret;
+
+	/* A regulator vote alone doesn't guarantee hardware collapse. */
+	if (gpudev->cx_is_on) {
+		ret = gpudev->cx_is_on(device);
+		if (ret != -EOPNOTSUPP)
+			return ret != 0;
+	}
+
+	return regulator_is_enabled(gmu->cx_gdsc) != 0;
+}
+
 #define CX_GDSC_TIMEOUT	5000	/* ms */
 static int gmu_disable_gdsc(struct gmu_device *gmu)
 {
@@ -1342,13 +1358,13 @@ static int gmu_disable_gdsc(struct gmu_device *gmu)
 	 */
 	t = jiffies + msecs_to_jiffies(CX_GDSC_TIMEOUT);
 	do {
-		if (!regulator_is_enabled(gmu->cx_gdsc))
+		if (!gmu_cx_is_on(gmu))
 			return 0;
 		usleep_range(10, 100);
 
 	} while (!(time_after(jiffies, t)));
 
-	if (!regulator_is_enabled(gmu->cx_gdsc))
+	if (!gmu_cx_is_on(gmu))
 		return 0;
 
 	dev_err(&gmu->pdev->dev, "GMU CX gdsc off timeout");
