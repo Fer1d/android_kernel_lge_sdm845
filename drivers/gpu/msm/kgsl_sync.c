@@ -495,6 +495,12 @@ struct kgsl_sync_fence_cb *kgsl_sync_fence_async_wait(int fd,
 	if (fence == NULL)
 		return ERR_PTR(-EINVAL);
 
+	/* Skip callback and debug name allocation for completed fences. */
+	if (test_bit(FENCE_FLAG_SIGNALED_BIT, &fence->flags)) {
+		fence_put(fence);
+		return NULL;
+	}
+
 	/* create the callback */
 	kcb = kzalloc(sizeof(*kcb), GFP_ATOMIC);
 	if (kcb == NULL) {
