@@ -458,6 +458,23 @@ struct dma_buf *dma_buf_get(int fd)
 EXPORT_SYMBOL_GPL(dma_buf_get);
 
 /**
+ * dma_buf_get_from_file - get a dma-buf reference from a live file
+ * @file: file held by the caller, e.g. via a locked VMA
+ *
+ * Return: a reference to be released with dma_buf_put(), or ERR_PTR(-EINVAL)
+ * if the file is not a dma-buf.
+ */
+struct dma_buf *dma_buf_get_from_file(struct file *file)
+{
+	if (!file || !is_dma_buf_file(file))
+		return ERR_PTR(-EINVAL);
+
+	get_file(file);
+	return file->private_data;
+}
+EXPORT_SYMBOL_GPL(dma_buf_get_from_file);
+
+/**
  * dma_buf_put - decreases refcount of the buffer
  * @dmabuf:	[in]	buffer to reduce refcount of
  *
