@@ -1246,42 +1246,40 @@ static int f2fs_statfs(struct dentry *dentry, struct kstatfs *buf)
 	struct super_block *sb = dentry->d_sb;
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	u64 id = huge_encode_dev(sb->s_bdev->bd_dev);
-	block_t total_count, user_block_count, start_count;
-	u64 avail_node_count;
+	u64 total_count, used_blocks, avail_node_count, reserved_nodes;
+	block_t user_block_count, start_count, root_reserved_blocks;
+	unsigned int total_valid_node_count;
 
 	total_count = le64_to_cpu(sbi->raw_super->block_count);
-	user_block_count = sbi->user_block_count;
 	start_count = le32_to_cpu(sbi->raw_super->segment0_blkaddr);
 	buf->f_type = F2FS_SUPER_MAGIC;
 	buf->f_bsize = sbi->blocksize;
-
-	buf->f_blocks = total_count - start_count;
-	buf->f_bfree = user_block_count - valid_user_blocks(sbi) -
-						sbi->current_reserved_blocks;
+	buf->f_blocks = total_count > start_count ? total_count - start_count : 0;
 
 	spin_lock(&sbi->stat_lock);
-	if (unlikely(buf->f_bfree <= sbi->unusable_block_count))
-		buf->f_bfree = 0;
-	else
-		buf->f_bfree -= sbi->unusable_block_count;
+	user_block_count = sbi->user_block_count;
+	used_blocks = (u64)valid_user_blocks(sbi) + sbi->current_reserved_blocks +
+			sbi->unusable_block_count;
+	root_reserved_blocks = F2FS_OPTION(sbi).root_reserved_blocks;
+	reserved_nodes = (u64)sbi->nquota_files + F2FS_RESERVED_NODE_NUM;
+	avail_node_count = sbi->total_node_count > reserved_nodes ?
+			sbi->total_node_count - reserved_nodes : 0;
+	total_valid_node_count = valid_node_count(sbi);
 	spin_unlock(&sbi->stat_lock);
 
-	if (buf->f_bfree > F2FS_OPTION(sbi).root_reserved_blocks)
-		buf->f_bavail = buf->f_bfree -
-				F2FS_OPTION(sbi).root_reserved_blocks;
-	else
-		buf->f_bavail = 0;
-
-	avail_node_count = sbi->total_node_count - sbi->nquota_files -
-						F2FS_RESERVED_NODE_NUM;
+	buf->f_bfree = user_block_count > used_blocks ?
+			user_block_count - used_blocks : 0;
+	buf->f_bavail = buf->f_bfree > root_reserved_blocks ?
+			buf->f_bfree - root_reserved_blocks : 0;
 
 	if (avail_node_count > user_block_count) {
 		buf->f_files = user_block_count;
 		buf->f_ffree = buf->f_bavail;
 	} else {
 		buf->f_files = avail_node_count;
-		buf->f_ffree = min(avail_node_count - valid_node_count(sbi),
-					buf->f_bavail);
+		buf->f_ffree = avail_node_count > total_valid_node_count ?
+			min(avail_node_count - total_valid_node_count,
+							buf->f_bavail) : 0;
 	}
 
 	buf->f_namelen = F2FS_NAME_LEN;
