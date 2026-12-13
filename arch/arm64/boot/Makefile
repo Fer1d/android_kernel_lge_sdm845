@@ -24,11 +24,20 @@ DTB_NAMES := $(subst $\",,$(CONFIG_BUILD_ARM64_APPENDED_DTB_IMAGE_NAMES))
 ifneq ($(DTB_NAMES),)
 DTB_LIST := $(addsuffix .dtb,$(DTB_NAMES))
 DTB_OBJS := $(addprefix $(obj)/dts/,$(DTB_LIST))
+else ifeq ($(CONFIG_MACH_SDM845_JUDYLN_LAO_COM)$(CONFIG_BUILD_ARM64_DT_OVERLAY),yy)
+DTB_OBJS := $(addprefix $(obj)/dts/qcom/,sdm845.dtb sdm845-v2.dtb sdm845-v2.1.dtb)
 else
 DTB_OBJS := $(shell find $(obj)/dts/ -name \*.dtb)
 endif
 
+# Match dts/lge/Makefile rather than packaging old boards from the output tree.
+ifeq ($(CONFIG_MACH_SDM845_JUDYLN_LAO_COM)$(CONFIG_BUILD_ARM64_DT_OVERLAY),yy)
+stb_dts := $(srctree)/arch/arm64/boot/dts/lge/sdm845-judy/sdm845-judyln_lao_com
+stb_overlays := $(notdir $(wildcard $(stb_dts)/*.dts))
+DTBO_OBJS := $(addprefix $(obj)/dts/lge/,$(stb_overlays:.dts=.dtbo))
+else
 DTBO_OBJS := $(shell find $(obj)/dts/ -name \*.dtbo)
+endif
 
 # Add RTIC DTB to the DTB list if RTIC MPGen is enabled
 ifdef RTIC_MPGEN
