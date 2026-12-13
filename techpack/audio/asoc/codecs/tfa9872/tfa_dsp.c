@@ -106,7 +106,7 @@ TFA_INTERNAL struct tfa98xx_handle_private handles_local[MAX_HANDLES];
 /* calibration done executed */
 #define TFA_MTPEX_POS	TFA98XX_KEY2_PROTECTED_MTP0_MTPEX_POS /**/
 
-static enum tfa_error _tfa_stop(tfa98xx_handle_t handle);
+static enum tfa98xx_error _tfa_stop(tfa98xx_handle_t handle);
 
 /*
  * static variables
@@ -4402,7 +4402,7 @@ tfa_run_wait_calibration(tfa98xx_handle_t handle, int *calibrate_done)
 	return err;
 }
 
-static enum tfa_error _tfa_stop(tfa98xx_handle_t handle)
+static enum tfa98xx_error _tfa_stop(tfa98xx_handle_t handle)
 {
 	enum tfa98xx_error err = TFA98XX_ERROR_OK;
 
@@ -4424,6 +4424,29 @@ static enum tfa_error _tfa_stop(tfa98xx_handle_t handle)
 	err = tfa98xx_aec_output(handle, 0);
 
 	return err;
+}
+
+static enum tfa_error tfa_service_error(enum tfa98xx_error err)
+{
+	switch (err) {
+	case TFA98XX_ERROR_OK:
+		return tfa_error_ok;
+	case TFA98XX_ERROR_DEVICE:
+	case TFA98XX_ERROR_I2C_FATAL:
+	case TFA98XX_ERROR_I2C_NON_FATAL:
+		return tfa_error_device;
+	case TFA98XX_ERROR_BAD_PARAMETER:
+		return tfa_error_bad_param;
+	case TFA98XX_ERROR_NO_CLOCK:
+		return tfa_error_noclock;
+	case TFA98XX_ERROR_STATE_TIMED_OUT:
+		return tfa_error_timeout;
+	case TFA98XX_ERROR_NOT_SUPPORTED:
+		/* DSP startup uses this extended status to stop retrying. */
+		return (enum tfa_error)TFA98XX_ERROR_NOT_SUPPORTED;
+	default:
+		return tfa_error_dsp;
+	}
 }
 
 enum tfa_error tfa_start(int next_profile, int *vstep)
@@ -4651,7 +4674,7 @@ enum tfa_error tfa_start(int next_profile, int *vstep)
 		tfa_cont_close(dev); /* close all of them */
 	}
 
-	return err;
+	return tfa_service_error(err);
 
 error_exit:
 	if (dev < devcount)
@@ -4677,7 +4700,7 @@ error_exit:
 
 	}
 
-	return err;
+	return tfa_service_error(err);
 }
 
 enum tfa_error tfa_stop(void)
@@ -4714,7 +4737,7 @@ error_exit:
 	for (dev = 0; dev < devcount; dev++)
 		tfa_cont_close(dev); /* close all of them */
 
-	return err;
+	return tfa_service_error(err);
 }
 
 /*
@@ -4772,7 +4795,7 @@ enum tfa_error tfa_reset(void)
 		tfa_cont_close(dev);
 	}
 
-	return err;
+	return tfa_service_error(err);
 }
 
 /*
