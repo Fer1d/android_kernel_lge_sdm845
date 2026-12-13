@@ -1309,11 +1309,17 @@ static DEVICE_ATTR(report_panel_dead, S_IRUGO,
 static int lge_dsi_panel_gpio_request(struct dsi_panel *panel)
 {
 	int rc = 0, i, j;
-	char name[10] = {0,};
+	char *name;
 
 	for (i = 0; i < panel->lge.pins_num; i++) {
 		if (gpio_is_valid(panel->lge.pins[i])) {
-			snprintf(name, sizeof(name), "panel_pin_%d_gpio", i);
+			/* gpiolib keeps the label pointer until gpio_free(). */
+			name = devm_kasprintf(panel->parent, GFP_KERNEL,
+					      "panel_pin_%d_gpio", i);
+			if (!name) {
+				rc = -ENOMEM;
+				break;
+			}
 			rc = gpio_request(panel->lge.pins[i], name);
 			if (rc) {
 				pr_err("request for %s failed, rc=%d\n", name, rc);
@@ -1323,7 +1329,7 @@ static int lge_dsi_panel_gpio_request(struct dsi_panel *panel)
 	}
 
 	if (i < panel->lge.pins_num) {
-		for (j = i; j >= 0; j--) {
+		for (j = i - 1; j >= 0; j--) {
 			if (gpio_is_valid(panel->lge.pins[j]))
 				gpio_free(panel->lge.pins[j]);
 		}
