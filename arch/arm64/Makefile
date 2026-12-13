@@ -11,6 +11,12 @@
 # Copyright (C) 1995-2001 by Russell King
 
 LDFLAGS_vmlinux	:=--no-undefined -X
+
+# Empty built-in archives provide no ELF header for LLD to infer the target.
+ifneq ($(filter ld.lld,$(notdir $(LD))),)
+LDFLAGS += -m $(if $(CONFIG_CPU_BIG_ENDIAN),aarch64elfb,aarch64elf)
+endif
+
 CPPFLAGS_vmlinux.lds = -DTEXT_OFFSET=$(TEXT_OFFSET)
 GZFLAGS		:=-9
 
@@ -18,7 +24,7 @@ ifeq ($(CONFIG_RELOCATABLE), y)
 # Pass --no-apply-dynamic-relocs to restore pre-binutils-2.27 behaviour
 # for relative relocs, since this leads to better Image compression
 # with the relocation offsets always being zero.
-LDFLAGS_vmlinux		+= -pie -shared -Bsymbolic \
+LDFLAGS_vmlinux		+= -pie $(if $(filter ld.lld,$(notdir $(LD))),-z notext,-shared) -Bsymbolic \
 			$(call ld-option, --no-apply-dynamic-relocs)
 endif
 
