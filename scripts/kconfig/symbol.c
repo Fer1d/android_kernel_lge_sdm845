@@ -1060,51 +1060,29 @@ sym_re_search_free:
  * When we check for recursive dependencies we use a stack to save
  * current state so we can print out relevant info to user.
  * The entries are located on the call stack so no need to free memory.
- * Note insert() remove() must always match to properly clear the stack.
  */
-static struct dep_stack {
+struct dep_stack {
 	struct dep_stack *prev, *next;
 	struct symbol *sym;
 	struct property *prop;
 	struct expr *expr;
-} *check_top;
+};
 
-static void dep_stack_insert(struct dep_stack *stack, struct symbol *sym)
+static void sym_check_print_recursive(struct dep_stack *top,
+				      struct symbol *last_sym)
 {
-	memset(stack, 0, sizeof(*stack));
-	if (check_top)
-		check_top->next = stack;
-	stack->prev = check_top;
-	stack->sym = sym;
-	check_top = stack;
-}
-
-static void dep_stack_remove(void)
-{
-	check_top = check_top->prev;
-	if (check_top)
-		check_top->next = NULL;
-}
-
-/*
- * Called when we have detected a recursive dependency.
- * check_top point to the top of the stact so we use
- * the ->prev pointer to locate the bottom of the stack.
- */
-static void sym_check_print_recursive(struct symbol *last_sym)
-{
-	struct dep_stack *stack;
+	struct dep_stack *stack, *next;
 	struct symbol *sym, *next_sym;
 	struct menu *menu = NULL;
 	struct property *prop;
-	struct dep_stack cv_stack;
+	struct dep_stack cv_stack = { .prev = top, .sym = last_sym };
 
 	if (sym_is_choice_value(last_sym)) {
-		dep_stack_insert(&cv_stack, last_sym);
+		top = &cv_stack;
 		last_sym = prop_get_symbol(sym_get_choice_prop(last_sym));
 	}
 
-	for (stack = check_top; stack != NULL; stack = stack->prev)
+	for (stack = top; stack != NULL; stack = stack->prev)
 		if (stack->sym == last_sym)
 			break;
 	if (!stack) {
@@ -1112,9 +1090,15 @@ static void sym_check_print_recursive(struct symbol *last_sym)
 		return;
 	}
 
-	for (; stack; stack = stack->next) {
+	/* Link the cycle in diagnostic order only while printing it. */
+	for (next = top; next != stack; next = next->prev)
+		next->prev->next = next;
+
+	for (; stack; stack = next) {
+		next = stack->next;
+		stack->next = NULL;
 		sym = stack->sym;
-		next_sym = stack->next ? stack->next->sym : last_sym;
+		next_sym = next ? next->sym : last_sym;
 		prop = stack->prop;
 		if (prop == NULL)
 			prop = stack->sym->prop;
@@ -1160,12 +1144,12 @@ static void sym_check_print_recursive(struct symbol *last_sym)
 				next_sym->name ? next_sym->name : "<choice>");
 		}
 	}
-
-	if (check_top == &cv_stack)
-		dep_stack_remove();
 }
 
-static struct symbol *sym_check_expr_deps(struct expr *e)
+static struct symbol *sym_check_deps_rec(struct symbol *sym,
+					 struct dep_stack *parent);
+
+static struct symbol *sym_check_expr_deps(struct expr *e, struct dep_stack *stack)
 {
 	struct symbol *sym;
 
@@ -1174,24 +1158,24 @@ static struct symbol *sym_check_expr_deps(struct expr *e)
 	switch (e->type) {
 	case E_OR:
 	case E_AND:
-		sym = sym_check_expr_deps(e->left.expr);
+		sym = sym_check_expr_deps(e->left.expr, stack);
 		if (sym)
 			return sym;
-		return sym_check_expr_deps(e->right.expr);
+		return sym_check_expr_deps(e->right.expr, stack);
 	case E_NOT:
-		return sym_check_expr_deps(e->left.expr);
+		return sym_check_expr_deps(e->left.expr, stack);
 	case E_EQUAL:
 	case E_GEQ:
 	case E_GTH:
 	case E_LEQ:
 	case E_LTH:
 	case E_UNEQUAL:
-		sym = sym_check_deps(e->left.sym);
+		sym = sym_check_deps_rec(e->left.sym, stack);
 		if (sym)
 			return sym;
-		return sym_check_deps(e->right.sym);
+		return sym_check_deps_rec(e->right.sym, stack);
 	case E_SYMBOL:
-		return sym_check_deps(e->left.sym);
+		return sym_check_deps_rec(e->left.sym, stack);
 	default:
 		break;
 	}
@@ -1200,61 +1184,56 @@ static struct symbol *sym_check_expr_deps(struct expr *e)
 }
 
 /* return NULL when dependencies are OK */
-static struct symbol *sym_check_sym_deps(struct symbol *sym)
+static struct symbol *sym_check_sym_deps(struct symbol *sym,
+					struct dep_stack *parent)
 {
 	struct symbol *sym2;
 	struct property *prop;
-	struct dep_stack stack;
+	struct dep_stack stack = { .prev = parent, .sym = sym };
 
-	dep_stack_insert(&stack, sym);
-
-	sym2 = sym_check_expr_deps(sym->rev_dep.expr);
+	sym2 = sym_check_expr_deps(sym->rev_dep.expr, &stack);
 	if (sym2)
-		goto out;
+		return sym2;
 
 	for (prop = sym->prop; prop; prop = prop->next) {
 		if (prop->type == P_CHOICE || prop->type == P_SELECT)
 			continue;
 		stack.prop = prop;
-		sym2 = sym_check_expr_deps(prop->visible.expr);
+		sym2 = sym_check_expr_deps(prop->visible.expr, &stack);
 		if (sym2)
 			break;
 		if (prop->type != P_DEFAULT || sym_is_choice(sym))
 			continue;
 		stack.expr = prop->expr;
-		sym2 = sym_check_expr_deps(prop->expr);
+		sym2 = sym_check_expr_deps(prop->expr, &stack);
 		if (sym2)
 			break;
 		stack.expr = NULL;
 	}
 
-out:
-	dep_stack_remove();
-
 	return sym2;
 }
 
-static struct symbol *sym_check_choice_deps(struct symbol *choice)
+static struct symbol *sym_check_choice_deps(struct symbol *choice,
+					   struct dep_stack *parent)
 {
 	struct symbol *sym, *sym2;
 	struct property *prop;
 	struct expr *e;
-	struct dep_stack stack;
-
-	dep_stack_insert(&stack, choice);
+	struct dep_stack stack = { .prev = parent, .sym = choice };
 
 	prop = sym_get_choice_prop(choice);
 	expr_list_for_each_sym(prop->expr, e, sym)
 		sym->flags |= (SYMBOL_CHECK | SYMBOL_CHECKED);
 
 	choice->flags |= (SYMBOL_CHECK | SYMBOL_CHECKED);
-	sym2 = sym_check_sym_deps(choice);
+	sym2 = sym_check_sym_deps(choice, &stack);
 	choice->flags &= ~SYMBOL_CHECK;
 	if (sym2)
 		goto out;
 
 	expr_list_for_each_sym(prop->expr, e, sym) {
-		sym2 = sym_check_sym_deps(sym);
+		sym2 = sym_check_sym_deps(sym, &stack);
 		if (sym2)
 			break;
 	}
@@ -1266,36 +1245,33 @@ out:
 	    prop_get_symbol(sym_get_choice_prop(sym2)) == choice)
 		sym2 = choice;
 
-	dep_stack_remove();
-
 	return sym2;
 }
 
-struct symbol *sym_check_deps(struct symbol *sym)
+static struct symbol *sym_check_deps_rec(struct symbol *sym,
+					 struct dep_stack *parent)
 {
 	struct symbol *sym2;
 	struct property *prop;
 
 	if (sym->flags & SYMBOL_CHECK) {
-		sym_check_print_recursive(sym);
+		sym_check_print_recursive(parent, sym);
 		return sym;
 	}
 	if (sym->flags & SYMBOL_CHECKED)
 		return NULL;
 
 	if (sym_is_choice_value(sym)) {
-		struct dep_stack stack;
+		struct dep_stack stack = { .prev = parent, .sym = sym };
 
 		/* for choice groups start the check with main choice symbol */
-		dep_stack_insert(&stack, sym);
 		prop = sym_get_choice_prop(sym);
-		sym2 = sym_check_deps(prop_get_symbol(prop));
-		dep_stack_remove();
+		sym2 = sym_check_deps_rec(prop_get_symbol(prop), &stack);
 	} else if (sym_is_choice(sym)) {
-		sym2 = sym_check_choice_deps(sym);
+		sym2 = sym_check_choice_deps(sym, parent);
 	} else {
 		sym->flags |= (SYMBOL_CHECK | SYMBOL_CHECKED);
-		sym2 = sym_check_sym_deps(sym);
+		sym2 = sym_check_sym_deps(sym, parent);
 		sym->flags &= ~SYMBOL_CHECK;
 	}
 
@@ -1303,6 +1279,11 @@ struct symbol *sym_check_deps(struct symbol *sym)
 		sym2 = NULL;
 
 	return sym2;
+}
+
+struct symbol *sym_check_deps(struct symbol *sym)
+{
+	return sym_check_deps_rec(sym, NULL);
 }
 
 struct property *prop_alloc(enum prop_type type, struct symbol *sym)
