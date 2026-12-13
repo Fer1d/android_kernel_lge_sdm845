@@ -542,10 +542,14 @@ config LTO_CLANG
           which may take several minutes.
 
           If you select this option, you must compile the kernel with clang >=
-          5.0 (make CC=clang) and GNU gold from binutils >= 2.27, and have the
-          LLVMgold plug-in in LD_LIBRARY_PATH.
+          5.0 (make CC=clang) and matching LLD (LD=ld.lld), or GNU gold
+          from binutils >= 2.27 with LLVMgold in LD_LIBRARY_PATH.
 
 endchoice
+
+config THINLTO
+	bool "Use ThinLTO instead of full LTO"
+	depends on LTO_CLANG
 
 config CFI
 	bool
