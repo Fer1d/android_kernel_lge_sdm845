@@ -21,7 +21,7 @@
 # vmlinux version (uname -v) cannot be updated during normal
 # descending-into-subdirs phase since we do not yet know if we need to
 # update vmlinux.
-# Therefore this step is delayed until just before final link of vmlinux.
+# Therefore update init/version.o just before archiving the link inputs.
 #
 # System.map is generated to document addresses of all kernel symbols
 
@@ -306,6 +306,9 @@ else
 	expr 0$(cat .old_version) + 1 >.version;
 fi;
 
+# LTO reuses vmlinux.o for the final link, so include the new version now.
+${MAKE} -f "${srctree}/scripts/Makefile.build" obj=init GCC_PLUGINS_CFLAGS="${GCC_PLUGINS_CFLAGS}"
+
 archive_builtin
 
 #link vmlinux.o
@@ -313,9 +316,6 @@ modpost_link vmlinux.o
 
 # modpost vmlinux.o to check for section mismatches
 ${MAKE} -f "${srctree}/scripts/Makefile.modpost" vmlinux.o
-
-# final build of init/
-${MAKE} -f "${srctree}/scripts/Makefile.build" obj=init GCC_PLUGINS_CFLAGS="${GCC_PLUGINS_CFLAGS}"
 
 if [ -n "${CONFIG_LTO_CLANG}" ]; then
 	# Re-use vmlinux.o, so we can avoid the slow LTO link step in
