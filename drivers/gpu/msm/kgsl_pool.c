@@ -87,7 +87,7 @@ _kgsl_pool_add_page(struct kgsl_page_pool *pool, struct page *p)
 
 	spin_lock(&pool->list_lock);
 	list_add_tail(&p->lru, &pool->page_list);
-	pool->page_count++;
+	WRITE_ONCE(pool->page_count, pool->page_count + 1);
 	spin_unlock(&pool->list_lock);
 }
 
@@ -100,7 +100,7 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 	spin_lock(&pool->list_lock);
 	if (pool->page_count) {
 		p = list_first_entry(&pool->page_list, struct page, lru);
-		pool->page_count--;
+		WRITE_ONCE(pool->page_count, pool->page_count - 1);
 		list_del(&p->lru);
 	}
 	spin_unlock(&pool->list_lock);
@@ -112,13 +112,8 @@ _kgsl_pool_get_page(struct kgsl_page_pool *pool)
 static int
 kgsl_pool_size(struct kgsl_page_pool *kgsl_pool)
 {
-	int size;
-
-	spin_lock(&kgsl_pool->list_lock);
-	size = kgsl_pool->page_count * (1 << kgsl_pool->pool_order);
-	spin_unlock(&kgsl_pool->list_lock);
-
-	return size;
+	/* The shrinker needs an estimate, not ownership of a list entry. */
+	return READ_ONCE(kgsl_pool->page_count) << kgsl_pool->pool_order;
 }
 
 /* Returns the number of pages in all kgsl page pools */
@@ -179,6 +174,8 @@ kgsl_pool_reduce(unsigned int target_pages, bool exit)
 	unsigned long pcount = 0;
 
 	total_pages = kgsl_pool_size_total();
+	if (target_pages >= total_pages)
+		return 0;
 
 	for (i = (kgsl_num_pools - 1); i >= 0; i--) {
 		pool = &kgsl_pools[i];
@@ -191,11 +188,10 @@ kgsl_pool_reduce(unsigned int target_pages, bool exit)
 		if (!pool->allocation_allowed && !exit)
 			continue;
 
-		total_pages -= pcount;
-
-		nr_removed = total_pages - target_pages;
-		if (nr_removed <= 0)
-			return pcount;
+		/* pcount already includes pages removed from every larger pool. */
+		if (pcount >= total_pages - target_pages)
+			break;
+		nr_removed = total_pages - target_pages - pcount;
 
 		/* Round up to integral number of pages in this pool */
 		nr_removed = ALIGN(nr_removed, 1 << pool->pool_order);
@@ -479,8 +475,15 @@ static unsigned long
 kgsl_pool_shrink_count_objects(struct shrinker *shrinker,
 					struct shrink_control *sc)
 {
-	/* Return total pool size as everything in pool can be freed */
-	return kgsl_pool_size_total();
+	unsigned long count = 0;
+	int i;
+
+	/* Reserved-only pools are drained at driver exit, not by reclaim. */
+	for (i = 0; i < kgsl_num_pools; i++)
+		if (kgsl_pools[i].allocation_allowed)
+			count += kgsl_pool_size(&kgsl_pools[i]);
+
+	return count;
 }
 
 /* Shrinker callback data*/
