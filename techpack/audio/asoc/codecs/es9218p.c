@@ -13,6 +13,7 @@
  */
 
 #include    <linux/module.h>
+#include    <linux/bitfield.h>
 #include    <linux/moduleparam.h>
 #include    <linux/init.h>
 #include    <linux/slab.h>
@@ -3696,57 +3697,49 @@ static int es9218_sabre_wcdon2bypass_put(struct snd_kcontrol *kcontrol,
 static int es9218_clk_divider_get(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int err_check = -1;
-    u8 reg_val;
+    int reg = 0;
 
-    if (es9218_power_state < ESS_PS_HIFI) {
-        pr_err("%s() : invalid state = %s\n", __func__, power_state[es9218_power_state]);
-        return 0;
-    }
+    /* Both PCM and DoP default to DIV4. Do not wake a powered-down DAC. */
+    mutex_lock(&g_es9218_priv->power_lock);
+    if (es9218_power_state >= ESS_PS_HIFI)
+        reg = es9218_read_reg(g_es9218_priv->i2c_client, MASTER_MODE_CONTROL);
+    mutex_unlock(&g_es9218_priv->power_lock);
+    if (reg < 0)
+        return reg;
 
-    err_check = es9218_read_reg(g_es9218_priv->i2c_client,
-                MASTER_MODE_CONTROL);
-    if (err_check >= 0) {
-        reg_val = err_check;
-    } else {
-        return -1;
-    }
-
-    reg_val = reg_val >> 5;
-    ucontrol->value.integer.value[0] = reg_val;
-
-    pr_debug("%s: i2s_length = 0x%x\n", __func__, reg_val);
-
+    ucontrol->value.enumerated.item[0] = FIELD_GET(I2S_CLK_DIVID_MASK, (u8)reg);
     return 0;
 }
 
 static int es9218_clk_divider_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int err_check = -1;
-    u8 reg_val;
+    const struct soc_enum *e = (const struct soc_enum *)kcontrol->private_value;
+    unsigned int divider = ucontrol->value.enumerated.item[0];
+    int reg, val, ret = 0;
 
-    if (es9218_power_state < ESS_PS_HIFI) {
-        pr_err("%s() : invalid state = %s\n", __func__, power_state[es9218_power_state]);
-        return 0;
+    if (divider >= e->items)
+        return -EINVAL;
+
+    mutex_lock(&g_es9218_priv->power_lock);
+    if (es9218_power_state < ESS_PS_HIFI)
+        goto out;
+
+    reg = es9218_read_reg(g_es9218_priv->i2c_client, MASTER_MODE_CONTROL);
+    if (reg < 0) {
+        ret = reg;
+        goto out;
     }
 
-    pr_debug("%s: ucontrol->value.integer.value[0]  = %ld\n", __func__, ucontrol->value.integer.value[0]);
-
-    err_check = es9218_read_reg(g_es9218_priv->i2c_client,
-                MASTER_MODE_CONTROL);
-    if (err_check >= 0) {
-        reg_val = err_check;
-    } else {
-        return -1;
+    val = (reg & ~I2S_CLK_DIVID_MASK) | FIELD_PREP(I2S_CLK_DIVID_MASK, divider);
+    if (val != reg) {
+        ret = es9218_write_reg(g_es9218_priv->i2c_client, MASTER_MODE_CONTROL, val);
+        if (!ret)
+            ret = 1;
     }
-
-    reg_val &= ~(I2S_CLK_DIVID_MASK);
-    reg_val |=  ucontrol->value.integer.value[0] << 5;
-
-    es9218_write_reg(g_es9218_priv->i2c_client,
-                MASTER_MODE_CONTROL, reg_val);
-    return 0;
+out:
+    mutex_unlock(&g_es9218_priv->power_lock);
+    return ret;
 }
 
 
