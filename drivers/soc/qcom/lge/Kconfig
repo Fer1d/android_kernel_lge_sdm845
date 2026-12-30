@@ -321,6 +321,17 @@ config LGE_PERF_CPUFREQ_VOTE
 	  a policy without raising its maximum frequency. If disabled, the
 	  two parameters remain visible but writes have no effect.
 
+config LGE_PERF_POLICY_MIN
+	bool "Honor the CPUFreq policy floor with CPU Input Boost"
+	depends on MACH_LGE && ARCH_SDM845 && CPU_FREQ && CPU_INPUT_BOOST
+	help
+	  Allow scaling_min_freq writes and keep the user floor when input
+	  boost changes. A lower policy maximum still takes precedence.
+	  Reducing the user maximum below the user minimum also lowers the
+	  saved minimum. Temporary performance votes and thermal limits do
+	  not change the saved settings. Leave disabled for the original
+	  kernel-only minimum frequency policy.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help

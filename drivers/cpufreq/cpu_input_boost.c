@@ -237,31 +237,23 @@ static int cpu_notifier_cb(struct notifier_block *nb, unsigned long action,
 {
 	struct boost_drv *b = container_of(nb, typeof(*b), cpu_notif);
 	struct cpufreq_policy *policy = data;
+	unsigned int floor;
 
 	if (action != CPUFREQ_ADJUST)
 		return NOTIFY_OK;
 
-	/* Unboost when the screen is off */
-	if (test_bit(SCREEN_OFF, &b->state)) {
-		policy->min = get_min_freq(policy);
-		return NOTIFY_OK;
-	}
-
-	/* Boost CPU to max frequency for max boost */
-	if (test_bit(MAX_BOOST, &b->state)) {
-		policy->min = get_max_boost_freq(policy);
-		return NOTIFY_OK;
-	}
-
-	/*
-	 * Boost to policy->max if the boost frequency is higher. When
-	 * unboosting, set policy->min to the absolute min freq for the CPU.
-	 */
-	if (test_bit(INPUT_BOOST, &b->state))
-		policy->min = get_input_boost_freq(policy);
+	if (test_bit(SCREEN_OFF, &b->state))
+		floor = get_min_freq(policy);
+	else if (test_bit(MAX_BOOST, &b->state))
+		floor = get_max_boost_freq(policy);
+	else if (test_bit(INPUT_BOOST, &b->state))
+		floor = get_input_boost_freq(policy);
 	else
-		policy->min = get_min_freq(policy);
+		floor = get_min_freq(policy);
 
+	if (IS_ENABLED(CONFIG_LGE_PERF_POLICY_MIN))
+		floor = min(max(policy->min, floor), policy->max);
+	policy->min = floor;
 	return NOTIFY_OK;
 }
 

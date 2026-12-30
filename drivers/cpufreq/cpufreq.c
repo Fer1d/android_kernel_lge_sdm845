@@ -773,28 +773,34 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 static ssize_t store_##file_name					\
 (struct cpufreq_policy *policy, const char *buf, size_t count)		\
 {									\
-	int ret, temp;							\
 	struct cpufreq_policy new_policy;				\
+	unsigned int user_min, user_max;				\
+	int ret;							\
 									\
 	if (IS_ENABLED(CONFIG_CPU_INPUT_BOOST) &&			\
-		&policy->object == &policy->min)			\
+	    !IS_ENABLED(CONFIG_LGE_PERF_POLICY_MIN) &&			\
+	    &policy->object == &policy->min)				\
 		return count;						\
 									\
 	memcpy(&new_policy, policy, sizeof(*policy));			\
 	new_policy.min = policy->user_policy.min;			\
 	new_policy.max = policy->user_policy.max;			\
 									\
-	new_policy.min = new_policy.user_policy.min;			\
-	new_policy.max = new_policy.user_policy.max;			\
-									\
 	ret = sscanf(buf, "%u", &new_policy.object);			\
 	if (ret != 1)							\
 		return -EINVAL;						\
+	if (IS_ENABLED(CONFIG_LGE_PERF_POLICY_MIN) &&			\
+	    &policy->object == &policy->max)				\
+		new_policy.min = min(new_policy.min, new_policy.max);	\
 									\
-	temp = new_policy.object;					\
-	ret = cpufreq_set_policy(policy, &new_policy);		\
-	if (!ret)							\
-		policy->user_policy.object = temp;			\
+	/* Keep notifier adjustments out of the saved user limits. */	\
+	user_min = new_policy.min;					\
+	user_max = new_policy.max;					\
+	ret = cpufreq_set_policy(policy, &new_policy);			\
+	if (!ret) {							\
+		policy->user_policy.min = user_min;			\
+		policy->user_policy.max = user_max;			\
+	}								\
 									\
 	return ret ? ret : count;					\
 }
@@ -2317,6 +2323,32 @@ int cpufreq_get_policy(struct cpufreq_policy *policy, unsigned int cpu)
 EXPORT_SYMBOL(cpufreq_get_policy);
 
 /*
+ * Table verification raises max if there is no OPP in [min, max]. Keep
+ * the cap instead, even if a notifier pushes min into the same gap.
+ */
+static int cpufreq_verify_policy(struct cpufreq_policy *policy)
+{
+	struct cpufreq_frequency_table *entry;
+	unsigned int ceiling = 0;
+
+	if (IS_ENABLED(CONFIG_LGE_PERF_POLICY_MIN) && policy->freq_table &&
+	    policy->min > policy->cpuinfo.min_freq &&
+	    policy->max < policy->cpuinfo.max_freq) {
+		cpufreq_for_each_valid_entry(entry, policy->freq_table) {
+			if (entry->frequency > policy->max)
+				continue;
+			ceiling = max(ceiling, entry->frequency);
+			if (ceiling >= policy->min)
+				break;
+		}
+		if (ceiling)
+			policy->min = min(policy->min, ceiling);
+	}
+
+	return cpufreq_driver->verify(policy);
+}
+
+/*
  * policy : current policy.
  * new_policy: policy to be set.
  */
@@ -2339,7 +2371,7 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 		return -EINVAL;
 
 	/* verify the cpu speed can be set within this limit */
-	ret = cpufreq_driver->verify(new_policy);
+	ret = cpufreq_verify_policy(new_policy);
 	if (ret)
 		return ret;
 
@@ -2356,7 +2388,7 @@ static int cpufreq_set_policy(struct cpufreq_policy *policy,
 	 * verify the cpu speed can be set within this limit, which might be
 	 * different to the first one
 	 */
-	ret = cpufreq_driver->verify(new_policy);
+	ret = cpufreq_verify_policy(new_policy);
 	if (ret)
 		return ret;
 
