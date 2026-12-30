@@ -1483,9 +1483,10 @@ config SCHED_POC_SELECTOR
 	help
 	  Fixed atomic64 idle bitmap selector derived from POC v2.6.3.
 	  Runtime mode starts at 0 (off); 1 observes candidates and 2 enables
-	  restricted selection. SCHED_POC_DEFAULT_ACTIVE can select mode 2
-	  after successful late sysctl registration. WALT/EAS policy and fallback
-	  remain in charge.
+	  restricted selection. With EAS_USE_NEED_IDLE, only equally ranked
+	  idle CPUs in the same group may be substituted after the EAS scan.
+	  SCHED_POC_DEFAULT_ACTIVE can select mode 2 after successful late
+	  sysctl registration. WALT/EAS policy and fallback remain in charge.
 	  If unsure, say N.
 
 config SCHED_POC_DEFAULT_ACTIVE

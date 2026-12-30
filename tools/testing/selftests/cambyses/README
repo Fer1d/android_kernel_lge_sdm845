@@ -27,8 +27,10 @@ fail their corresponding C assertions.
 It is NOT complete Cambyses. Full/block rotation is deferred; no successor is
 cached across double_lock_balance. Tests cover budget, overshoot, vendor redo
 reset, one-concession lifetime, candidate/target validation, and a simulated
-lock-drop successor removal. Existing BORE/POC content outside the experiment
-is checked against the baseline.
+lock-drop successor removal. The comparison outside the two Cambyses regions
+checks the exact PELT remainder update before restoring the historical assignment
+for comparison, and excludes only added standalone POC guards in the EAS path.
+Existing BORE and POC trial code must still match the baseline.
 
 Host scaffolding does not reproduce real scheduler locking, WALT accounting,
 or device behavior. Passing these tests does not establish device/WALT safety.

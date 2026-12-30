@@ -118,17 +118,23 @@ static bool poc_has_rtg(struct task_struct *p)
 #endif
 }
 
-static bool poc_policy_eligible(struct task_struct *p)
+static bool poc_policy_common(struct task_struct *p)
 {
 	/* No NUMA balancing calls, fork/exec, running-task migration, or SMT. */
 	if (IS_ENABLED(CONFIG_NUMA_BALANCING) || IS_ENABLED(CONFIG_SCHED_SMT) ||
 	    p->state != TASK_WAKING || poc_has_rtg(p) ||
 	    task_boost_policy(p) != SCHED_BOOST_NONE ||
 	    schedtune_task_boost(p) != 0 ||
-	    ((current->flags | p->flags) & PF_WAKE_UP_IDLE) ||
-	    (sched_feat(EAS_USE_NEED_IDLE) && schedtune_prefer_idle(p)))
+	    ((current->flags | p->flags) & PF_WAKE_UP_IDLE))
 		return false;
 	return !task_uclamp_active(p);
+}
+
+static bool poc_policy_eligible(struct task_struct *p)
+{
+	/* Converted prefer-idle requests may only break a tie after EAS. */
+	return poc_policy_common(p) &&
+		!(sched_feat(EAS_USE_NEED_IDLE) && schedtune_prefer_idle(p));
 }
 
 /* POC_TEST_BEGIN candidate */

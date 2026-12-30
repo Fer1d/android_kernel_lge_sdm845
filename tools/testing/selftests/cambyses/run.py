@@ -16,6 +16,37 @@ def tokens(text):
     return re.findall(r'\w+|[^\s]', text)
 
 
+def normalize_prefix(text, baseline):
+    # Match only the forward PELT update, not the backwards-clock reset.
+    step = '\tdelta >>= 10;\n\tif (!delta)\n\t\treturn 0;\n'
+    old = step + '\tsa->last_update_time = now;\n'
+    carry = (step + '\t/* Carry the sub-1024 ns remainder into the next PELT update. */\n'
+             '\tsa->last_update_time += delta << 10;\n')
+    assert baseline.count(old) == 1, 'unexpected baseline PELT update'
+    assert text.count(carry) == 1, 'expected PELT remainder carry'
+    text = text.replace(carry, old, 1)
+
+    # Only new standalone POC guards in the EAS path are independent. Keep
+    # the historical trial code, its #else path and all other directives.
+    start = text.index('\n}\n', text.index('static int cpu_util_wake(')) + 3
+    end = text.index('\n}\n', text.index('static inline int find_best_target(', start))
+
+    def strip_idle_ties(match):
+        block = match.group()
+        if not re.search(r'\bpoc_(?:prefer_idle|idle_ties|balance)\b', block):
+            return block
+        # Only the helper definitions introduce a new blank line.
+        return '' if '\nstruct poc_idle_ties {' in block else match.group(1)
+
+    eas = re.sub(r'^#ifdef CONFIG_SCHED_POC_SELECTOR\n(?:(?![ \t]*#).*\n)*#endif\n(\n?)',
+                 strip_idle_ties, text[start:end], flags=re.M)
+    # select_energy_cpu_brute saves the original SchedTune preference.
+    anchor = '\tfbt_env.rtg_target = rtg_target;\n'
+    save = ('#ifdef CONFIG_SCHED_POC_SELECTOR\n'
+            '\tfbt_env.poc_prefer_idle = prefer_idle;\n#endif\n')
+    return (text[:start] + eas + text[end:]).replace(anchor + save, anchor, 1)
+
+
 def main():
     source = SOURCE.read_text()
     begin = source.index('#ifdef CONFIG_SCHED_CAMBYSES_BUDGET\n/* Sticky')
@@ -26,13 +57,15 @@ def main():
     start = baseline.index('static int detach_tasks(struct lb_env *env)')
     finish = baseline.index('\n/*\n * attach_task()', start)
     original = baseline[start:finish]
-    # Everything outside the isolated region must match HEAD, including BORE/POC.
+    # Keep both extracted regions unmodified and compare their surroundings to BASE.
     pred_begin = source.index('#ifdef CONFIG_SCHED_CAMBYSES_BUDGET\n')
     pred_end = source.index('#endif /* migration predicate */', pred_begin) + len('#endif /* migration predicate */\n')
     predicate = source[pred_begin:pred_end]
     base_pred_begin = baseline.index('static\nint can_migrate_task(')
     base_pred_end = baseline.index('\n/*\n * detach_task()', base_pred_begin)
-    assert source[:pred_begin] == baseline[:base_pred_begin]
+    prefix = baseline[:base_pred_begin]
+    assert normalize_prefix(source[:pred_begin], prefix) == prefix, \
+        'unexpected fair.c change before the migration predicate'
     assert source[pred_end:begin] == baseline[base_pred_end:start]
     assert source[end + len('#endif /* CONFIG_SCHED_CAMBYSES_BUDGET */\n'):] == baseline[finish:]
     cc = os.environ.get('CC', 'cc')
@@ -49,7 +82,7 @@ def main():
             off = subprocess.check_output([cc, '-E', '-P', '-x', 'c', *defines, str(selection)], text=True)
             expected = subprocess.check_output([cc, '-E', '-P', '-x', 'c', *defines, str(legacy)], text=True)
             assert tokens(off) == tokens(expected), 'CONFIG=n/off differs from original'
-        print('PASS CONFIG=n/off preprocessed source tokens; outside-region BORE/POC unchanged', flush=True)
+        print('PASS CONFIG=n/off preprocessed source tokens; PELT carry and normalized fair.c baseline', flush=True)
         for preempt in (False, True):
             for enabled in (False, True):
                 binary = tmp / 'host-test'

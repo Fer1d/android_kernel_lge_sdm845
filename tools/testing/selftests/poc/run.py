@@ -262,9 +262,15 @@ def without_poc(text):
 baseline_root = pathlib.Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else root
 baseline = subprocess.check_output(['git', '-C', str(baseline_root),
                                    'show', '0943f923a568:kernel/sched/fair.c'], text=True)
-# Ignore formatting-only differences in the split common conditions.
+# Keep the independent PELT accounting change in the expected token stream.
+step = '\tdelta >>= 10;\n\tif (!delta)\n\t\treturn 0;\n'
+old = step + '\tsa->last_update_time = now;\n'
+carry = (step + '\t/* Carry the sub-1024 ns remainder into the next PELT update. */\n'
+         '\tsa->last_update_time += delta << 10;\n')
+assert baseline.count(old) == 1 and fair.count(carry) == 1
+baseline = baseline.replace(old, carry, 1)
 assert ''.join(without_poc(fair).split()) == ''.join(baseline.split())
-print('PASS config=n fair integration: original 0943 token stream')
+print('PASS config=n fair integration: original 0943 tokens plus PELT carry')
 
 # Actual Case A.1 block: proves restricted active increments EAS_SELECTED,
 # not just shadow candidate counts. Keep its production return/condition.
@@ -311,9 +317,33 @@ def c_function(text, signature):
         i += 1
     return text[a:i] + '\n'
 
+# Compile the real conversion, full current EAS scan and historical scan with
+# identical CPU topology, load, affinity and idle-state fixtures.
+with tempfile.TemporaryDirectory(prefix='poc-need-idle-') as temp:
+    tmp = pathlib.Path(temp)
+    a = fair.index('struct find_best_target_env {')
+    env = fair[a:fair.index('};', a) + 2]
+    a = fair.index('struct poc_idle_ties {')
+    helpers = fair[a:fair.index('\n#endif', a)]
+    signature = 'static inline int find_best_target('
+    original = c_function(baseline, signature).replace('int find_best_target(', 'int original_target(')
+    # The POC and legacy loop headers share a closing brace across #else.
+    a = fair.index(signature)
+    current_scan = fair[a:fair.index('\n}\n', a) + 3]
+    (tmp / 'selection.h').write_text(env + '\n' + helpers + '\n' + original + current_scan)
+    a = fair.index('fbt_env.rtg_target = rtg_target;')
+    (tmp / 'convert.h').write_text(fair[a:fair.index('fbt_env.placement_boost =', a)])
+    fixture = shim.replace('struct sched_domain {', 'struct sched_domain { struct sched_group *groups;')
+    test = root / 'tools/testing/selftests/poc/need_idle.c'
+    code = '#define CONFIG_SCHED_POC_SELECTOR 1\n' + fixture + source + reset_fn + test.read_text()
+    exe = tmp / 'need-idle'
+    subprocess.run(['cc', '-std=gnu99', '-fsanitize=undefined', '-fno-sanitize-recover=all',
+                    '-I', str(tmp), '-x', 'c', '-', '-o', str(exe)], input=code, text=True, check=True)
+    subprocess.run([str(exe)], cwd=tmp, check=True)
+
 sysctl = (baseline_root / 'kernel/sysctl.c').read_text()
 parser = '#define TMPBUFLEN 22\n'
-for name in ['static size_t proc_skip_spaces(', 'static int proc_get_long(',
+for name in ['static void proc_skip_spaces(', 'static int proc_get_long(',
              'static int proc_put_long(', 'static int proc_put_char(',
              'static int do_proc_dointvec_conv(']:
     parser += c_function(sysctl, name)

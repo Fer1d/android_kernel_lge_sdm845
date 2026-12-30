@@ -7041,6 +7041,9 @@ static int cpu_util_wake(int cpu, struct task_struct *p)
 }
 
 struct find_best_target_env {
+#ifdef CONFIG_SCHED_POC_SELECTOR
+	bool poc_prefer_idle;
+#endif
 	struct cpumask *rtg_target;
 	bool need_idle;
 	int placement_boost;
@@ -7124,6 +7127,75 @@ static int start_cpu(struct task_struct *p, bool boosted,
 }
 
 unsigned int sched_smp_overlap_capacity;
+#ifdef CONFIG_SCHED_POC_SELECTOR
+/* Only break ties among idle CPUs which passed the normal Case B scan. */
+struct poc_idle_ties {
+	u64 mask;
+	unsigned long capacity;
+	unsigned long spare;
+	int state;
+};
+
+static bool poc_idle_still_tied(struct task_struct *p, int cpu, int seed,
+		const struct cpumask *scope, const struct poc_idle_ties *ties)
+{
+	unsigned long raw, util, capped;
+
+	if (!poc_candidate_valid(p, cpu, seed, scope) ||
+	    capacity_orig_of(cpu) != ties->capacity ||
+	    thermal_cap(cpu) < ties->capacity ||
+	    idle_get_state_idx(cpu_rq(cpu)) != ties->state)
+		return false;
+
+	raw = cpu_util_wake(cpu, p) + task_util(p);
+	util = cpu_uclamp_util(cpu, max(raw, boosted_task_util(p)), p);
+	capped = max(util, capacity_min_of(cpu));
+	return capped <= ties->capacity && ties->capacity - capped == ties->spare &&
+		!cpu_check_overutil_condition(cpu, max(raw, util)) && idle_cpu(cpu);
+}
+
+static int poc_break_idle_tie(struct task_struct *p, int seed, int best,
+		const struct cpumask *scope, const struct poc_idle_ties *ties)
+{
+	u64 mask;
+	int next;
+
+	/* Never turn staying on the previous CPU into a migration or vice versa. */
+	if (best < 0 || best == task_cpu(p) || !ties->mask)
+		return best;
+
+	poc_count(POC_EAS_ATTEMPTS);
+	mask = ties->mask & atomic64_read(&poc_idle_mask) & cpumask_bits(scope)[0] &
+		cpumask_bits(tsk_cpus_allowed(p))[0] & ~poc_cpu_bit(task_cpu(p));
+	if (!(mask & poc_cpu_bit(best)) || !(mask & (mask - 1))) {
+		poc_count(POC_NO_CANDIDATE);
+		return best;
+	}
+	if (!poc_policy_common(p) || !schedtune_prefer_idle(p) ||
+	    !sched_feat(EAS_USE_NEED_IDLE) || !sysctl_sched_cstate_aware) {
+		poc_count(POC_POLICY_FALLBACK);
+		return best;
+	}
+
+	/* Observing alternatives must not advance the active RR cursor. */
+	if (READ_ONCE(poc_mode) == 2)
+		next = poc_pick(mask, __this_cpu_inc_return(poc_rr));
+	else
+		next = poc_pick(mask & ~poc_cpu_bit(best), 0);
+	if (!poc_idle_still_tied(p, best, seed, scope, ties) ||
+	    (next != best && !poc_idle_still_tied(p, next, seed, scope, ties))) {
+		poc_count(POC_REJECTED);
+		return best;
+	}
+	poc_count(POC_EAS_CANDIDATES);
+	if (next == best || READ_ONCE(poc_mode) != 2)
+		return best;
+
+	poc_count(POC_EAS_SELECTED);
+	return next;
+}
+#endif
+
 static inline int find_best_target(struct task_struct *p, int *backup_cpu,
 				   bool boosted, bool prefer_idle,
 				   struct find_best_target_env *fbt_env)
@@ -7175,6 +7247,10 @@ static inline int find_best_target(struct task_struct *p, int *backup_cpu,
 		cpumask_t search_cpus;
 		bool do_rotate = false, avoid_prev_cpu = false;
 #ifdef CONFIG_SCHED_POC_SELECTOR
+		struct poc_idle_ties ties = { 0 };
+		bool poc_balance;
+#endif
+#ifdef CONFIG_SCHED_POC_SELECTOR
 		int poc_hint = -1, poc_resume;
 		bool poc_trial = false;
 #endif
@@ -7185,6 +7261,14 @@ static inline int find_best_target(struct task_struct *p, int *backup_cpu,
 				       &do_rotate, &first_cpu_bit_env);
 		if (do_rotate)
 			fbt_env->avoid_prev_cpu = avoid_prev_cpu;
+#ifdef CONFIG_SCHED_POC_SELECTOR
+		/* Decide before retry: the second half of a rotation clears do_rotate. */
+		poc_balance = static_branch_unlikely(&sched_poc_reader) &&
+			fbt_env->poc_prefer_idle && !prefer_idle && fbt_env->need_idle &&
+			sysctl_sched_cstate_aware && !do_rotate && !avoid_prev_cpu &&
+			!fbt_env->avoid_prev_cpu && !boosted && !fbt_env->rtg_target &&
+			fbt_env->placement_boost == SCHED_BOOST_NONE;
+#endif
 
 #ifdef CONFIG_SCHED_POC_SELECTOR
 		/* Only the existing prefer_idle case, in this group. Rotation,
@@ -7420,6 +7504,12 @@ retry:
 				 * IOW, prefer a deep IDLE LITTLE CPU vs a
 				 * shallow idle big CPU.
 				 */
+#ifdef CONFIG_SCHED_POC_SELECTOR
+				if (poc_balance && ties.mask && idle_idx == ties.state &&
+				    capacity_orig == ties.capacity && min_capped_util <= capacity_orig &&
+				    capacity_orig - min_capped_util == ties.spare)
+					ties.mask |= poc_cpu_bit(i);
+#endif
 				if (sysctl_sched_cstate_aware &&
 				    best_idle_cstate <= idle_idx)
 					continue;
@@ -7430,6 +7520,15 @@ retry:
 							    min_capped_util;
 				best_idle_cstate = idle_idx;
 				best_idle_cpu = i;
+#ifdef CONFIG_SCHED_POC_SELECTOR
+				if (poc_balance) {
+					ties.mask = idle_idx >= 0 && min_capped_util <= capacity_orig ?
+						poc_cpu_bit(i) : 0;
+					ties.capacity = capacity_orig;
+					ties.spare = target_idle_max_spare_cap;
+					ties.state = idle_idx;
+				}
+#endif
 				continue;
 			}
 
@@ -7483,6 +7582,11 @@ retry:
 			goto retry;
 		}
 
+#ifdef CONFIG_SCHED_POC_SELECTOR
+		if (poc_balance)
+			best_idle_cpu = poc_break_idle_tie(p, cpu, best_idle_cpu,
+						 sched_group_cpus(sg), &ties);
+#endif
 		if (!sysctl_sched_is_big_little && !prefer_idle) {
 
 			/*
@@ -7731,6 +7835,9 @@ static int select_energy_cpu_brute(struct task_struct *p, int prev_cpu, int sync
 #endif
 
 	fbt_env.rtg_target = rtg_target;
+#ifdef CONFIG_SCHED_POC_SELECTOR
+	fbt_env.poc_prefer_idle = prefer_idle;
+#endif
 	if (sched_feat(EAS_USE_NEED_IDLE) && prefer_idle) {
 		fbt_env.need_idle = true;
 		prefer_idle = false;
