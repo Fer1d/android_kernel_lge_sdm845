@@ -44,13 +44,11 @@ static inline int f2fs_acl_count(size_t size)
 
 static struct posix_acl *f2fs_acl_from_disk(const char *value, size_t size)
 {
-	int i, count;
+	int i, count, err = -EINVAL;
 	struct posix_acl *acl;
-	struct f2fs_acl_header *hdr = (struct f2fs_acl_header *)value;
-	struct f2fs_acl_entry *entry = (struct f2fs_acl_entry *)(hdr + 1);
-	const char *end = value + size;
+	const struct f2fs_acl_header *hdr = (const void *)value;
 
-	if (size < sizeof(struct f2fs_acl_header))
+	if (size < sizeof(*hdr))
 		return ERR_PTR(-EINVAL);
 
 	if (hdr->a_version != cpu_to_le32(F2FS_ACL_VERSION))
@@ -66,47 +64,52 @@ static struct posix_acl *f2fs_acl_from_disk(const char *value, size_t size)
 	if (!acl)
 		return ERR_PTR(-ENOMEM);
 
+	value += sizeof(*hdr);
+	size -= sizeof(*hdr);
 	for (i = 0; i < count; i++) {
+		const struct f2fs_acl_entry *entry = (const void *)value;
+		struct posix_acl_entry *pa = &acl->a_entries[i];
+		size_t len = sizeof(struct f2fs_acl_entry_short);
 
-		if ((char *)entry > end)
+		if (unlikely(size < len)) {
+			err = -EFSCORRUPTED;
 			goto fail;
+		}
+		pa->e_tag = le16_to_cpu(entry->e_tag);
+		pa->e_perm = le16_to_cpu(entry->e_perm);
 
-		acl->a_entries[i].e_tag  = le16_to_cpu(entry->e_tag);
-		acl->a_entries[i].e_perm = le16_to_cpu(entry->e_perm);
-
-		switch (acl->a_entries[i].e_tag) {
+		switch (pa->e_tag) {
 		case ACL_USER_OBJ:
 		case ACL_GROUP_OBJ:
 		case ACL_MASK:
 		case ACL_OTHER:
-			entry = (struct f2fs_acl_entry *)((char *)entry +
-					sizeof(struct f2fs_acl_entry_short));
 			break;
-
 		case ACL_USER:
-			acl->a_entries[i].e_uid =
-				make_kuid(&init_user_ns,
-						le32_to_cpu(entry->e_id));
-			entry = (struct f2fs_acl_entry *)((char *)entry +
-					sizeof(struct f2fs_acl_entry));
-			break;
 		case ACL_GROUP:
-			acl->a_entries[i].e_gid =
-				make_kgid(&init_user_ns,
+			len = sizeof(*entry);
+			if (unlikely(size < len)) {
+				err = -EFSCORRUPTED;
+				goto fail;
+			}
+			if (pa->e_tag == ACL_USER)
+				pa->e_uid = make_kuid(&init_user_ns,
 						le32_to_cpu(entry->e_id));
-			entry = (struct f2fs_acl_entry *)((char *)entry +
-					sizeof(struct f2fs_acl_entry));
+			else
+				pa->e_gid = make_kgid(&init_user_ns,
+						le32_to_cpu(entry->e_id));
 			break;
 		default:
 			goto fail;
 		}
+		value += len;
+		size -= len;
 	}
-	if ((char *)entry != end)
+	if (size)
 		goto fail;
 	return acl;
 fail:
 	posix_acl_release(acl);
-	return ERR_PTR(-EINVAL);
+	return ERR_PTR(err);
 }
 
 static void *f2fs_acl_to_disk(struct f2fs_sb_info *sbi,
@@ -184,12 +187,18 @@ static struct posix_acl *__f2fs_get_acl(struct inode *inode, int type,
 							retval, dpage);
 	}
 
-	if (retval > 0)
+	if (retval > 0) {
 		acl = f2fs_acl_from_disk(value, retval);
-	else if (retval == -ENODATA)
+		if (unlikely(acl == ERR_PTR(-EFSCORRUPTED))) {
+			f2fs_err(F2FS_I_SB(inode),
+				 "inode (%lu) has truncated ACL", inode->i_ino);
+			set_sbi_flag(F2FS_I_SB(inode), SBI_NEED_FSCK);
+		}
+	} else if (retval == -ENODATA) {
 		acl = NULL;
-	else
+	} else {
 		acl = ERR_PTR(retval);
+	}
 	kvfree(value);
 
 	return acl;
