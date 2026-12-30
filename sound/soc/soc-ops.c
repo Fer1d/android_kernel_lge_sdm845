@@ -377,6 +377,19 @@ int snd_soc_put_volsw(struct snd_kcontrol *kcontrol,
 }
 EXPORT_SYMBOL_GPL(snd_soc_put_volsw);
 
+static unsigned int snd_soc_volsw_sx_mask(const struct soc_mixer_control *mc)
+{
+	unsigned int bits;
+
+	/* Signed endpoints need a sign bit: -84..40 occupies eight bits. */
+	if (mc->min < 0)
+		return GENMASK(fls(max(~mc->min, mc->max)), 0);
+
+	/* Legacy SX controls encode the minimum and wrap through zero. */
+	bits = fls((unsigned int)mc->min + mc->max);
+	return bits ? (1U << (bits - 1)) - 1 : 0;
+}
+
 /**
  * snd_soc_get_volsw_sx - single mixer get callback
  * @kcontrol: mixer control
@@ -397,9 +410,8 @@ int snd_soc_get_volsw_sx(struct snd_kcontrol *kcontrol,
 	unsigned int reg2 = mc->rreg;
 	unsigned int shift = mc->shift;
 	unsigned int rshift = mc->rshift;
-	int max = mc->max;
 	int min = mc->min;
-	unsigned int mask = (1U << (fls(min + max) - 1)) - 1;
+	unsigned int mask = snd_soc_volsw_sx_mask(mc);
 	unsigned int val;
 	int ret;
 
@@ -442,43 +454,38 @@ int snd_soc_put_volsw_sx(struct snd_kcontrol *kcontrol,
 	unsigned int reg2 = mc->rreg;
 	unsigned int shift = mc->shift;
 	unsigned int rshift = mc->rshift;
-	int max = mc->max;
 	int min = mc->min;
-	unsigned int mask = (1U << (fls(min + max) - 1)) - 1;
-	int err = 0;
-	unsigned int val, val_mask, val2 = 0;
+	unsigned int mask = snd_soc_volsw_sx_mask(mc);
+	bool stereo = snd_soc_volsw_is_stereo(mc);
+	long left = ucontrol->value.integer.value[0];
+	long right = stereo ? ucontrol->value.integer.value[1] : 0;
+	long limit = mc->max;
+	unsigned int val, val_mask;
+	int err, ret;
 
-	val = ucontrol->value.integer.value[0];
-	if (mc->platform_max && val > mc->platform_max)
+	/* Qualcomm SX controls use signed endpoints, but userspace supplies
+	 * zero-based indices, as advertised by snd_soc_info_volsw_sx().
+	 * Keep the step-count limit for codecs with an encoded offset.
+	 */
+	if (mc->platform_max && mc->platform_max < limit)
+		limit = mc->platform_max;
+	if (min < 0)
+		limit -= min;
+
+	/* Check both channels before changing either register. */
+	if (left < 0 || left > limit || right < 0 || right > limit)
 		return -EINVAL;
-	if (val > max)
-		return -EINVAL;
-	if (val < 0)
-		return -EINVAL;
+
 	val_mask = mask << shift;
-	val = (val + min) & mask;
-	val = val << shift;
+	val = ((left + min) & mask) << shift;
+	ret = snd_soc_component_update_bits(component, reg, val_mask, val);
+	if (ret < 0 || !stereo)
+		return ret;
 
-	err = snd_soc_component_update_bits(component, reg, val_mask, val);
-	if (err < 0)
-		return err;
-
-	if (snd_soc_volsw_is_stereo(mc)) {
-		val2 = ucontrol->value.integer.value[1];
-
-		if (mc->platform_max && val2 > mc->platform_max)
-			return -EINVAL;
-		if (val2 > max)
-			return -EINVAL;
-
-		val_mask = mask << rshift;
-		val2 = (val2 + min) & mask;
-		val2 = val2 << rshift;
-
-		err = snd_soc_component_update_bits(component, reg2, val_mask,
-			val2);
-	}
-	return err;
+	val_mask = mask << rshift;
+	val = ((right + min) & mask) << rshift;
+	err = snd_soc_component_update_bits(component, reg2, val_mask, val);
+	return err < 0 ? err : ret | err;
 }
 EXPORT_SYMBOL_GPL(snd_soc_put_volsw_sx);
 
