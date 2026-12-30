@@ -176,29 +176,24 @@ int lge_update_backlight(struct dsi_panel *panel)
 		return -EINVAL;
 
 	bd = panel->bl_config.bd;
-	if (bd == NULL)
-		return -EINVAL;
-
-	if (panel->lge.allow_bl_update || !lge_dsi_panel_is_power_on_interactive(panel))
-		return 0;
-
-	mutex_lock(&bd->ops_lock);
-	if (panel->lge.bl_lvl_unset < 0) {
-		rc = 0;
-		goto exit;
-	}
-
 	display = container_of(panel->host, struct dsi_display, host);
-
-	rc = dsi_display_set_backlight(display, panel->lge.bl_lvl_unset);
-	if (!rc) {
-		pr_info("<--%pS unset=%d\n", __builtin_return_address(0), panel->lge.bl_lvl_unset);
+	/* The first frame may precede the first backlight request. */
+	if (bd)
+		mutex_lock(&bd->ops_lock);
+	mutex_lock(&display->display_lock);
+	if (!READ_ONCE(panel->lge.panel_dead) &&
+			panel->lge.lp_state == LGE_PANEL_NOLP &&
+			lge_dsi_panel_is_power_on_interactive(panel)) {
+		panel->lge.allow_bl_update = true;
+		if (panel->lge.bl_lvl_unset >= 0) {
+			rc = dsi_display_set_backlight(display, panel->lge.bl_lvl_unset);
+			if (!rc)
+				panel->lge.bl_lvl_unset = -1;
+		}
 	}
-	panel->lge.allow_bl_update = true;
-	panel->lge.bl_lvl_unset = -1;
-
-exit:
-	mutex_unlock(&bd->ops_lock);
+	mutex_unlock(&display->display_lock);
+	if (bd)
+		mutex_unlock(&bd->ops_lock);
 	return rc;
 }
 
@@ -267,23 +262,20 @@ int lge_backlight_device_update_status(struct backlight_device *bd)
 	}
 
 	mutex_lock(&display->display_lock);
-	if (panel->lge.lp_state == LGE_PANEL_NOLP && panel->lge.allow_bl_update) {
-		panel->lge.bl_lvl_unset = -1;
-		if (c_conn->ops.set_backlight) {
-			event.type = DRM_EVENT_SYS_BACKLIGHT;
-			event.length = sizeof(u32);
-			msm_mode_object_event_notify(&c_conn->base.base,
-					c_conn->base.dev, &event, (u8 *)&brightness);
-			rc = c_conn->ops.set_backlight(c_conn->display, bl_lvl);
-			pr_info("BR:%d BL:%d %s\n", brightness, bl_lvl, lge_get_blmapname(bl_type));
-		}
-	} else if (!panel->lge.allow_bl_update) {
-		panel->lge.bl_lvl_unset = bl_lvl;
-		pr_info("brightness = %d, bl_lvl = %d -> differed (not allow) %s\n", brightness, bl_lvl, lge_get_blmapname(bl_type));
-	} else {
-		panel->lge.bl_lvl_unset = bl_lvl;
-		pr_info("brightness = %d, bl_lvl = %d -> differed %s\n", brightness, bl_lvl, lge_get_blmapname(bl_type));
+	panel->lge.bl_lvl_unset = bl_lvl;
+	if (!READ_ONCE(panel->lge.panel_dead) &&
+			panel->lge.lp_state == LGE_PANEL_NOLP && panel->lge.allow_bl_update &&
+			c_conn->ops.set_backlight) {
+		event.type = DRM_EVENT_SYS_BACKLIGHT;
+		event.length = sizeof(u32);
+		msm_mode_object_event_notify(&c_conn->base.base,
+				c_conn->base.dev, &event, (u8 *)&brightness);
+		rc = c_conn->ops.set_backlight(c_conn->display, bl_lvl);
+		if (!rc)
+			panel->lge.bl_lvl_unset = -1;
 	}
+	pr_debug("BR:%d BL:%d %s pending=%d rc=%d\n", brightness, bl_lvl,
+			lge_get_blmapname(bl_type), panel->lge.bl_lvl_unset, rc);
 	mutex_unlock(&display->display_lock);
 
 	return rc;

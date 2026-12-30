@@ -1078,16 +1078,11 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 	if (panel->lge.panel_dead) {
 		panel->lge.panel_dead = false;
 		lge_panel_notifier_call_chain(LGE_PANEL_EVENT_RECOVERY, 0, LGE_PANEL_RECOVERY_ALIVE);
-		if (panel->lge.bl_lvl_recovery_unset == -1) {
-			panel->bl_config.bl_level = panel->lge.bl_lvl_unset;
-			dsi_panel_set_backlight(panel, panel->lge.bl_lvl_unset);
-		} else {
-			panel->bl_config.bl_level = panel->lge.bl_lvl_recovery_unset;
-			dsi_panel_set_backlight(panel, panel->lge.bl_lvl_recovery_unset);
-		}
+		/* A newer request, including zero, takes priority over the snapshot. */
+		if (panel->lge.bl_lvl_unset < 0)
+			panel->lge.bl_lvl_unset = panel->lge.bl_lvl_recovery_unset;
 		panel->lge.bl_lvl_recovery_unset = -1;
-		panel->lge.bl_lvl_unset = -1;
-		panel->lge.allow_bl_update = true;
+		panel->lge.allow_bl_update = false;
 	}
 
 	if (lge_get_factory_boot() || lge_get_mfts_mode()) {
@@ -1138,11 +1133,10 @@ static void lge_mdss_panel_dead_notify(struct dsi_display *display)
 	pr_info("******** ESD detected!!!!LCD recovery function called!!!! ********\n");
 	display->panel->lge.panel_dead = true;
 
-	if (display->panel->lge.bl_lvl_unset == -1 && display->panel->lge.allow_bl_update == false)
-		display->panel->lge.bl_lvl_recovery_unset = -1;
-	else if (display->panel->lge.bl_lvl_unset != -1 && display->panel->lge.allow_bl_update == false)
-		display->panel->lge.bl_lvl_recovery_unset = display->panel->lge.bl_lvl_unset;
-	else
+	display->panel->lge.bl_lvl_recovery_unset =
+		READ_ONCE(display->panel->lge.bl_lvl_unset);
+	if (display->panel->lge.bl_lvl_recovery_unset < 0 &&
+	    READ_ONCE(display->panel->lge.allow_bl_update))
 		display->panel->lge.bl_lvl_recovery_unset = display->panel->bl_config.bl_level;
 
 	mutex_unlock(&display->panel->panel_lock);

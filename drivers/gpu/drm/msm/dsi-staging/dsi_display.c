@@ -179,7 +179,7 @@ int dsi_display_set_backlight(void *display, u32 bl_lvl)
 	u32 bl_scale, bl_scale_ad;
 #endif
 	u64 bl_temp;
-	int rc = 0;
+	int rc = 0, clk_rc;
 
 	if (dsi_display == NULL || dsi_display->panel == NULL)
 		return -EINVAL;
@@ -220,12 +220,13 @@ int dsi_display_set_backlight(void *display, u32 bl_lvl)
 	if (rc)
 		pr_err("unable to set backlight\n");
 
-	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+	clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
-	if (rc) {
+	if (clk_rc) {
 		pr_err("[%s] failed to disable DSI core clocks, rc=%d\n",
-		       dsi_display->name, rc);
-		goto error;
+		       dsi_display->name, clk_rc);
+		if (!rc)
+			rc = clk_rc;
 	}
 
 error:
@@ -770,13 +771,11 @@ static int dsi_display_status_check_te(struct dsi_display *display)
 		if (!display->panel->lge.panel_dead) {
 			display->panel->lge.panel_dead = true;
 
-			if (display->panel->lge.bl_lvl_unset == -1 && display->panel->lge.allow_bl_update == false)
-				display->panel->lge.bl_lvl_recovery_unset = -1;
-			else if (display->panel->lge.bl_lvl_unset != -1 && display->panel->lge.allow_bl_update == false)
-				display->panel->lge.bl_lvl_recovery_unset = display->panel->lge.bl_lvl_unset;
-			else
+			display->panel->lge.bl_lvl_recovery_unset =
+				READ_ONCE(display->panel->lge.bl_lvl_unset);
+			if (display->panel->lge.bl_lvl_recovery_unset < 0 &&
+			    READ_ONCE(display->panel->lge.allow_bl_update))
 				display->panel->lge.bl_lvl_recovery_unset = display->panel->bl_config.bl_level;
-
 
 			if (lge_get_factory_boot() || lge_get_mfts_mode()) {
 				if (display->panel->lge.use_panel_err_detect && display->panel->lge.err_detect_irq_enabled)
@@ -1062,7 +1061,7 @@ int dsi_display_set_power(struct drm_connector *connector,
 	struct dsi_display *display = disp;
 	int rc = 0;
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
-	struct backlight_device *bd;
+	bool was_lp;
 	struct lge_blmap *blmap;
 #endif
 
@@ -1073,6 +1072,8 @@ int dsi_display_set_power(struct drm_connector *connector,
 
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
 	mutex_lock(&display->display_lock);
+	was_lp = display->panel->lge.lp_state == LGE_PANEL_LP1 ||
+			display->panel->lge.lp_state == LGE_PANEL_LP2;
 	pr_info("+++ power_mode=%d\n", power_mode);
 #endif
 
@@ -1088,56 +1089,50 @@ int dsi_display_set_power(struct drm_connector *connector,
 		break;
 	}
 
+	if (rc) {
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
-	mutex_unlock(&display->display_lock);
+		mutex_unlock(&display->display_lock);
 #endif
-	if (rc)
 		return rc;
+	}
 
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
-	if ((display->panel->lge.use_dim_ctrl) &&
-			(power_mode != SDE_MODE_DPMS_ON)) {
+	/* Serialize pending levels with both backlight update callbacks. */
+	if (display->panel->lge.use_dim_ctrl && power_mode != SDE_MODE_DPMS_ON)
 		display->panel->lge.bc_dim_en = BC_DIM_OFF;
-	}
-
-	if (power_mode == SDE_MODE_DPMS_ON) {
-		if (display->panel->lge.ddic_ops && display->panel->lge.ddic_ops->mplus_mode_set)
-			display->panel->lge.ddic_ops->mplus_mode_set(display->panel,
-				display->panel->lge.adv_mp_mode);
-	}
-
-	bd = display->panel->bl_config.bd;
-	if (bd != NULL)
-		mutex_lock(&bd->ops_lock);
 
 	if (power_mode == SDE_MODE_DPMS_OFF) {
+		int bl_rc;
+
 		pr_info("SDE_MODE_DPMS_OFF backlight 0\n");
 		display->panel->lge.allow_bl_update = false;
 		display->panel->lge.bl_lvl_unset = -1;
 		display->panel->lge.allow_bl_update_ex = false;
 		display->panel->lge.bl_ex_lvl_unset = -1;
+
+		/* The panel is already OFF; keep the connector in sync. */
 		blmap = lge_get_blmap(display->panel, LGE_BLMAP_DEFAULT);
-		if (blmap && blmap->map) {
-			rc = dsi_display_set_backlight(display, blmap->map[0]);
-			if (rc) {
-				pr_err("failed to update backlight\n");
-			}
-		} else {
-			rc = dsi_display_set_backlight(display, 0);
-			if (rc) {
-				pr_err("failed to update backlight\n");
-			}
-		}
+		bl_rc = dsi_display_set_backlight(display,
+				blmap && blmap->map && blmap->size > 0 ?
+				blmap->map[0] : 0);
+		if (bl_rc)
+			pr_err("failed to clear backlight on power off: %d\n",
+					bl_rc);
 	} else if (power_mode == SDE_MODE_DPMS_LP1 || power_mode == SDE_MODE_DPMS_LP2) {
 		display->panel->lge.allow_bl_update = false;
-		display->panel->lge.bl_lvl_unset = -1;
+		/* LP1 and LP2 share the same pending wake-up brightness. */
+		if (!was_lp)
+			display->panel->lge.bl_lvl_unset = -1;
 	} else if (power_mode == SDE_MODE_DPMS_ON) {
 		display->panel->lge.allow_bl_update_ex = false;
 		display->panel->lge.bl_ex_lvl_unset = -1;
 	}
+	mutex_unlock(&display->display_lock);
 
-	if (bd != NULL)
-		mutex_unlock(&bd->ops_lock);
+	if (power_mode == SDE_MODE_DPMS_ON && display->panel->lge.ddic_ops &&
+			display->panel->lge.ddic_ops->mplus_mode_set)
+		display->panel->lge.ddic_ops->mplus_mode_set(display->panel,
+				display->panel->lge.adv_mp_mode);
 
 	pr_info("--- power_mode=%d\n", power_mode);
 #endif
@@ -6798,15 +6793,17 @@ int dsi_display_post_kickoff(struct dsi_display *display)
 		return -EINVAL;
 	}
 
-	if (c_conn->last_panel_power_mode == SDE_MODE_DPMS_ON) {
-		if ((display->panel) && (display->panel->lge.bl_lvl_unset >= 0)
-				&& (!display->panel->lge.allow_bl_update)) {
-			rc = lge_update_backlight(display->panel);
-			if (rc) {
-				pr_err("failed to update backlight\n");
-			}
+	if (display->panel && READ_ONCE(display->panel->lge.panel_dead))
+		return 0;
 
-			if ((display->panel->lge.use_dim_ctrl) &&
+	if (c_conn->last_panel_power_mode == SDE_MODE_DPMS_ON) {
+		if (display->panel && (!READ_ONCE(display->panel->lge.allow_bl_update) ||
+				READ_ONCE(display->panel->lge.bl_lvl_unset) >= 0)) {
+			rc = lge_update_backlight(display->panel);
+			if (rc)
+				pr_err_ratelimited("failed to update backlight: %d\n", rc);
+
+			if (!rc && (display->panel->lge.use_dim_ctrl) &&
 					(display->panel->lge.bc_dim_en == BC_DIM_OFF) &&
 					(display->panel->lge.ddic_ops) &&
 					(display->panel->lge.ddic_ops->set_dim_ctrl)) {
@@ -6825,12 +6822,12 @@ int dsi_display_post_kickoff(struct dsi_display *display)
 		}
 	} else if (c_conn->last_panel_power_mode == SDE_MODE_DPMS_LP1 ||
 				c_conn->last_panel_power_mode == SDE_MODE_DPMS_LP2) {
-		if ((display->panel) && (display->panel->lge.bl_ex_lvl_unset >= 0)
-				&& (!display->panel->lge.allow_bl_update_ex)) {
+		if (display->panel && display->panel->lge.bl_ex_device &&
+				(!READ_ONCE(display->panel->lge.allow_bl_update_ex) ||
+				 READ_ONCE(display->panel->lge.bl_ex_lvl_unset) >= 0)) {
 			rc = lge_update_backlight_ex(display->panel);
-			if (rc) {
-				pr_err("failed to update backlight ex\n");
-			}
+			if (rc)
+				pr_err_ratelimited("failed to update backlight ex: %d\n", rc);
 		}
 	}
 

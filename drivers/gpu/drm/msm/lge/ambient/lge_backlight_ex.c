@@ -21,7 +21,7 @@ extern struct lge_blmap *lge_get_blmap(struct dsi_panel *panel, enum lge_blmap_t
 int dsi_display_set_backlight_ex(struct dsi_display *dsi_display, u32 bl_lvl)
 {
 	struct dsi_panel *panel;
-	int rc = 0;
+	int rc = 0, clk_rc;
 
 	if (dsi_display == NULL || dsi_display->panel == NULL)
 		return -EINVAL;
@@ -46,12 +46,13 @@ int dsi_display_set_backlight_ex(struct dsi_display *dsi_display, u32 bl_lvl)
 	if (rc)
 		pr_err("unable to set backlight\n");
 
-	rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
+	clk_rc = dsi_display_clk_ctrl(dsi_display->dsi_clk_handle,
 			DSI_CORE_CLK, DSI_CLK_OFF);
-	if (rc) {
+	if (clk_rc) {
 		pr_err("[%s] failed to disable DSI core clocks, rc=%d\n",
-		       dsi_display->name, rc);
-		goto error;
+		       dsi_display->name, clk_rc);
+		if (!rc)
+			rc = clk_rc;
 	}
 
 error:
@@ -72,25 +73,21 @@ int lge_update_backlight_ex(struct dsi_panel *panel)
 	if (ex_bd == NULL)
 		return -EINVAL;
 
-	if (panel->lge.allow_bl_update_ex || !lge_dsi_panel_is_power_on_lp(panel))
-		return 0;
-
-	mutex_lock(&ex_bd->ops_lock);
-	if (panel->lge.bl_ex_lvl_unset < 0) {
-		rc = 0;
-		goto exit;
-	}
-
 	display = container_of(panel->host, struct dsi_display, host);
-
-	rc = dsi_display_set_backlight_ex(display, panel->lge.bl_ex_lvl_unset);
-	if (!rc) {
-		pr_info("<--%pS unset=%d\n", __builtin_return_address(0), panel->lge.bl_ex_lvl_unset);
+	mutex_lock(&ex_bd->ops_lock);
+	mutex_lock(&display->display_lock);
+	if (!READ_ONCE(panel->lge.panel_dead) &&
+			(panel->lge.lp_state == LGE_PANEL_LP1 ||
+			panel->lge.lp_state == LGE_PANEL_LP2) &&
+			lge_dsi_panel_is_power_on_lp(panel)) {
+		panel->lge.allow_bl_update_ex = true;
+		if (panel->lge.bl_ex_lvl_unset >= 0) {
+			rc = dsi_display_set_backlight_ex(display, panel->lge.bl_ex_lvl_unset);
+			if (!rc)
+				panel->lge.bl_ex_lvl_unset = -1;
+		}
 	}
-	panel->lge.allow_bl_update_ex = true;
-	panel->lge.bl_ex_lvl_unset = -1;
-
-exit:
+	mutex_unlock(&display->display_lock);
 	mutex_unlock(&ex_bd->ops_lock);
 	return rc;
 }
@@ -103,7 +100,7 @@ static int lge_backlight_ex_device_update_status(struct backlight_device *bd)
 	struct dsi_display *display;
 	struct sde_connector *c_conn;
 	enum lge_blmap_type bl_type;
-	int bl_lvl;
+	int bl_lvl, rc = 0;
 
 	brightness = bd->props.brightness;
 
@@ -134,21 +131,20 @@ static int lge_backlight_ex_device_update_status(struct backlight_device *bd)
 	}
 
 	mutex_lock(&display->display_lock);
-	if (((panel->lge.lp_state == LGE_PANEL_LP2) || (panel->lge.lp_state == LGE_PANEL_LP1))
-			&& panel->lge.allow_bl_update_ex) {
-		panel->lge.bl_ex_lvl_unset = -1;
-		dsi_display_set_backlight_ex(display, bl_lvl);
-		pr_info("BR:%d BL:%d %s\n", brightness, bl_lvl, lge_get_blmapname(bl_type));
-	} else if (!panel->lge.allow_bl_update_ex) {
-		panel->lge.bl_ex_lvl_unset = bl_lvl;
-		pr_info("brightness=%d, bl_lvl=%d -> differed (not allow)\n", brightness, bl_lvl);
-	} else {
-		panel->lge.bl_ex_lvl_unset = bl_lvl;
-		pr_info("brightness=%d, bl_lvl=%d -> differed\n", brightness, bl_lvl);
+	panel->lge.bl_ex_lvl_unset = bl_lvl;
+	if (!READ_ONCE(panel->lge.panel_dead) &&
+			(panel->lge.lp_state == LGE_PANEL_LP2 ||
+			panel->lge.lp_state == LGE_PANEL_LP1) &&
+			panel->lge.allow_bl_update_ex) {
+		rc = dsi_display_set_backlight_ex(display, bl_lvl);
+		if (!rc)
+			panel->lge.bl_ex_lvl_unset = -1;
 	}
+	pr_debug("BR:%d BL:%d %s pending=%d rc=%d\n", brightness, bl_lvl,
+			lge_get_blmapname(bl_type), panel->lge.bl_ex_lvl_unset, rc);
 	mutex_unlock(&display->display_lock);
 
-	return 0;
+	return rc;
 }
 
 static int lge_backlight_ex_device_get_brightness(struct backlight_device *bd)

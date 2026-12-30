@@ -529,8 +529,8 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	struct dsi_backlight_config *bl_config;
 	int rc = 0;
 
-	if (!c_conn) {
-		SDE_ERROR("Invalid params sde_connector null\n");
+	if (!c_conn || !c_conn->ops.set_backlight) {
+		SDE_ERROR("Invalid backlight connector\n");
 		return -EINVAL;
 	}
 
@@ -544,12 +544,20 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 
 	bl_config = &dsi_display->panel->bl_config;
 
-	if (dsi_display->panel->bl_config.bl_update ==
-		BL_UPDATE_DELAY_UNTIL_FIRST_FRAME && !c_conn->allow_bl_update) {
-		c_conn->unset_bl_level = bl_config->bl_level;
-		return 0;
-	}
+	if (bl_config->bl_update == BL_UPDATE_DELAY_UNTIL_FIRST_FRAME &&
+			!c_conn->allow_bl_update)
+		return -EAGAIN;
 
+#if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
+	/* Never replay the interactive level over AOD or a newer LG request. */
+	mutex_lock(&dsi_display->display_lock);
+	if (dsi_display->panel->lge.lp_state != LGE_PANEL_NOLP ||
+			!dsi_display->panel->lge.allow_bl_update ||
+			dsi_display->panel->lge.bl_lvl_unset >= 0) {
+		mutex_unlock(&dsi_display->display_lock);
+		return -EAGAIN;
+	}
+#endif
 	if (c_conn->unset_bl_level)
 		bl_config->bl_level = c_conn->unset_bl_level;
 
@@ -567,7 +575,11 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 		bl_config->bl_scale, bl_config->bl_scale_ad,
 		bl_config->bl_level);
 	rc = c_conn->ops.set_backlight(dsi_display, bl_config->bl_level);
-	c_conn->unset_bl_level = 0;
+	if (!rc)
+		c_conn->unset_bl_level = 0;
+#if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
+	mutex_unlock(&dsi_display->display_lock);
+#endif
 
 	return rc;
 }
@@ -625,7 +637,8 @@ static int _sde_connector_update_dirty_properties(
 			break;
 		case CONNECTOR_PROP_BL_SCALE:
 		case CONNECTOR_PROP_AD_BL_SCALE:
-			_sde_connector_update_bl_scale(c_conn);
+			/* Apply both scales together after the power update. */
+			c_conn->bl_scale_dirty = true;
 			break;
 		default:
 			/* nothing to do for most properties */
@@ -641,8 +654,9 @@ static int _sde_connector_update_dirty_properties(
 	 * for updating backlight if any unset backlight level is present
 	 */
 	if (c_conn->bl_scale_dirty || c_conn->unset_bl_level) {
-		_sde_connector_update_bl_scale(c_conn);
 		c_conn->bl_scale_dirty = false;
+		if (_sde_connector_update_bl_scale(c_conn))
+			c_conn->bl_scale_dirty = true;
 	}
 
 	return 0;
