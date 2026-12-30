@@ -932,8 +932,14 @@ static void sde_hw_rotator_map_vaddr(struct sde_dbg_buf *dbgbuf,
 	dbgbuf->height = buf->height;
 
 	if (dbgbuf->dmabuf && (dbgbuf->buflen > 0)) {
-		dma_buf_begin_cpu_access(dbgbuf->dmabuf, DMA_FROM_DEVICE);
+		if (dma_buf_begin_cpu_access(dbgbuf->dmabuf, DMA_FROM_DEVICE))
+			return;
 		dbgbuf->vaddr = dma_buf_kmap(dbgbuf->dmabuf, 0);
+		if (IS_ERR_OR_NULL(dbgbuf->vaddr)) {
+			dbgbuf->vaddr = NULL;
+			dma_buf_end_cpu_access(dbgbuf->dmabuf, DMA_FROM_DEVICE);
+			return;
+		}
 		SDEROT_DBG("vaddr mapping: 0x%p/%ld w:%d/h:%d\n",
 				dbgbuf->vaddr, dbgbuf->buflen,
 				dbgbuf->width, dbgbuf->height);
@@ -2148,11 +2154,15 @@ static int sde_hw_rotator_swts_create(struct sde_hw_rotator *rot)
 		goto err_unmap;
 	}
 
-	dma_buf_begin_cpu_access(data->srcp_dma_buf, DMA_FROM_DEVICE);
+	rc = dma_buf_begin_cpu_access(data->srcp_dma_buf, DMA_FROM_DEVICE);
+	if (rc)
+		goto kmap_err;
 	rot->swts_buffer = dma_buf_kmap(data->srcp_dma_buf, 0);
 	if (IS_ERR_OR_NULL(rot->swts_buffer)) {
 		SDEROT_ERR("ion kernel memory mapping failed\n");
-		rc = IS_ERR(rot->swts_buffer);
+		rc = rot->swts_buffer ? PTR_ERR(rot->swts_buffer) : -ENOMEM;
+		rot->swts_buffer = NULL;
+		dma_buf_end_cpu_access(data->srcp_dma_buf, DMA_FROM_DEVICE);
 		goto kmap_err;
 	}
 
@@ -2176,6 +2186,7 @@ err_detach:
 err_put:
 	dma_buf_put(data->srcp_dma_buf);
 	data->srcp_dma_buf = NULL;
+	sde_smmu_ctrl(0);
 imap_err:
 	ion_free(rot->iclient, handle);
 
@@ -2192,8 +2203,8 @@ static void sde_hw_rotator_swtc_destroy(struct sde_hw_rotator *rot)
 
 	data = &rot->swts_buf;
 
-	dma_buf_end_cpu_access(data->srcp_dma_buf, DMA_FROM_DEVICE);
 	dma_buf_kunmap(data->srcp_dma_buf, 0, rot->swts_buffer);
+	dma_buf_end_cpu_access(data->srcp_dma_buf, DMA_FROM_DEVICE);
 
 	sde_smmu_unmap_dma_buf(data->srcp_table, SDE_IOMMU_DOMAIN_ROT_UNSECURE,
 			DMA_FROM_DEVICE, data->srcp_dma_buf);

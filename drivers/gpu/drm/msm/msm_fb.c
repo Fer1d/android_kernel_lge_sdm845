@@ -149,8 +149,14 @@ static int msm_framebuffer_kmap(struct drm_framebuffer *fb)
 			msm_fb->vaddr[i] = NULL;
 			continue;
 		}
-		dma_buf_begin_cpu_access(bo->dma_buf, DMA_BIDIRECTIONAL);
+		if (dma_buf_begin_cpu_access(bo->dma_buf, DMA_BIDIRECTIONAL))
+			continue;
 		msm_fb->vaddr[i] = dma_buf_kmap(bo->dma_buf, 0);
+		if (IS_ERR_OR_NULL(msm_fb->vaddr[i])) {
+			msm_fb->vaddr[i] = NULL;
+			dma_buf_end_cpu_access(bo->dma_buf, DMA_BIDIRECTIONAL);
+			continue;
+		}
 		DRM_INFO("FB[%u]: vaddr[%d]:%ux%u\n", fb->base.id, i,
 			fb->width, fb->height);
 	}

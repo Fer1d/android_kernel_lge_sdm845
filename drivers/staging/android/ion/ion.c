@@ -1352,6 +1352,12 @@ static void ion_dma_buf_release(struct dma_buf *dmabuf)
 	ion_buffer_put(buffer);
 }
 
+static void *ion_dma_buf_kmap_atomic(struct dma_buf *dmabuf, unsigned long offset)
+{
+	/* Heap mapping takes a mutex and may allocate a vmap area. */
+	return NULL;
+}
+
 static void *ion_dma_buf_kmap(struct dma_buf *dmabuf, unsigned long offset)
 {
 	struct ion_buffer *buffer = dmabuf->priv;
@@ -1404,8 +1410,7 @@ static struct dma_buf_ops dma_buf_ops = {
 	.release = ion_dma_buf_release,
 	.begin_cpu_access = ion_dma_buf_begin_cpu_access,
 	.end_cpu_access = ion_dma_buf_end_cpu_access,
-	.kmap_atomic = ion_dma_buf_kmap,
-	.kunmap_atomic = ion_dma_buf_kunmap,
+	.kmap_atomic = ion_dma_buf_kmap_atomic,
 	.kmap = ion_dma_buf_kmap,
 	.kunmap = ion_dma_buf_kunmap,
 };
