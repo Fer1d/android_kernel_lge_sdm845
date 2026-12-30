@@ -4,6 +4,8 @@
 #define GF_CUSTOM_NOTIFIER
 
 #include <linux/types.h>
+#include <linux/kref.h>
+#include <linux/workqueue.h>
 #include <linux/notifier.h>
 #ifdef GF_CUSTOM_NOTIFIER
 #include <linux/lge_panel_notify.h>
@@ -215,7 +217,11 @@ struct gf_dev {
 	u32 qup_id;
 	u32 vddio_uV;
 	bool pipe_owner;
+	struct kref ref;
+	struct delayed_work power_off_work;
 	bool power_on;
+	bool irq_wake;
+	bool irq_requested;
 	unsigned users;
 	signed irq_gpio;
 	signed reset_gpio;
@@ -235,12 +241,7 @@ struct gf_dev {
 	struct mutex frame_lock;
 };
 
-int  gf_parse_dts(struct gf_dev* gf_dev);
-void gf_cleanup(struct gf_dev *gf_dev);
-
-int  gf_power_on(struct gf_dev *gf_dev);
-int  gf_power_off(struct gf_dev *gf_dev);
-
+int  gf_parse_dts(struct gf_dev *gf_dev);
 int  gf_hw_reset(struct gf_dev *gf_dev, unsigned int delay_ms);
 int  gf_irq_num(struct gf_dev *gf_dev);
 

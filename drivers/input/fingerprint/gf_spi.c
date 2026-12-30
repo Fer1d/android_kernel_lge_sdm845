@@ -97,7 +97,8 @@ static DECLARE_BITMAP(minors, N_SPI_MINORS);
 static LIST_HEAD(device_list);
 static DEFINE_MUTEX(device_list_lock);
 
-static struct gf_dev gf;
+#define GF_PROBE_GRACE_MS 10000
+#define GF_POWER_OFF_DELAY_MS 5000
 static unsigned int bufsiz = 22180;//132*112*1.5+4
 //static unsigned char g_frame_buf[22180]= {0};
 //static unsigned int g_chipID = 0;
@@ -130,7 +131,6 @@ static struct spi_driver gf_driver;
 #elif defined(USE_PLATFORM_BUS)
 static struct platform_driver gf_driver;
 #endif
-static int gf_probe_fail = 0;
 
 /******************* CLK Related Start ****************/
 #if 0
@@ -279,34 +279,18 @@ static int gfspi_ioctl_clk_uninit(struct gf_dev *gf_dev)
 /******************* Enable/Disable IRQ Start ****************/
 static void gf_enable_irq(struct gf_dev *gf_dev)
 {
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_ENTRY();
-#endif
-	if (gf_dev->irq_enabled) {
-		gf_dbg("IRQ has been enabled.\n");
-	} else {
+	if (!gf_dev->irq_enabled) {
 		enable_irq(gf_dev->irq);
 		gf_dev->irq_enabled = 1;
 	}
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_EXIT();
-#endif
 }
 
 static void gf_disable_irq(struct gf_dev *gf_dev)
 {
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_ENTRY();
-#endif
 	if (gf_dev->irq_enabled) {
 		gf_dev->irq_enabled = 0;
 		disable_irq(gf_dev->irq);
-	} else {
-		gf_dbg("IRQ has been disabled.\n");
 	}
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_EXIT();
-#endif
 }
 /******************* Enable/Disable IRQ End ****************/
 
@@ -546,202 +530,189 @@ static void nav_event_input(struct gf_dev *gf_dev, gf_nav_code_t gf_nav_code)
 	}
 }
 #endif
+/* Serialize the power vote, IRQ state and users under device_list_lock. */
+static int gf_regulator_set(struct gf_dev *gf_dev, bool enable)
+{
+	int ret;
+
+	if (gf_dev->power_on == enable)
+		return 0;
+
+	if (enable) {
+		ret = regulator_enable(gf_dev->vreg);
+	} else {
+		/* L19 may stay on for audio, so hold the sensor in reset. */
+		gpio_set_value(gf_dev->reset_gpio, 0);
+		ret = regulator_disable(gf_dev->vreg);
+		if (ret == -EAGAIN || ret == -EBUSY) {
+			usleep_range(1000, 2000);
+			ret = regulator_disable(gf_dev->vreg);
+		}
+	}
+	if (ret) {
+		dev_err_ratelimited(&gf_dev->spi->dev, "VDDIO %s failed: %d\n",
+				    enable ? "enable" : "disable", ret);
+		return ret;
+	}
+	gf_dev->power_on = enable;
+	return 0;
+}
+
+static void gf_set_irq_wake(struct gf_dev *gf_dev, bool enable)
+{
+	int ret;
+
+	if (gf_dev->irq_wake == enable)
+		return;
+	ret = irq_set_irq_wake(gf_dev->irq, enable);
+	if (ret)
+		dev_warn_ratelimited(&gf_dev->spi->dev, "IRQ wake failed: %d\n", ret);
+	else
+		gf_dev->irq_wake = enable;
+}
+
+static void gf_deactivate(struct gf_dev *gf_dev)
+{
+	gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE;
+	gf_disable_irq(gf_dev);
+	gf_set_irq_wake(gf_dev, false);
+}
+
+static int gf_activate(struct gf_dev *gf_dev)
+{
+	int ret;
+
+	if (gf_dev->device_available == GF_DEVICE_AVAILABLE)
+		return 0;
+
+	cancel_delayed_work(&gf_dev->power_off_work);
+	ret = gf_regulator_set(gf_dev, true);
+	if (ret)
+		return ret;
+
+	msleep(10);
+	ret = gf_hw_reset(gf_dev, 5);
+	if (ret) {
+		gf_regulator_set(gf_dev, false);
+		return ret;
+	}
+
+	/* Restore the HAL's IRQ choice across an explicit power cycle. */
+	gf_set_irq_wake(gf_dev, true);
+	gf_dev->device_available = GF_DEVICE_AVAILABLE;
+	if (gf_dev->irq_requested)
+		gf_enable_irq(gf_dev);
+	return 0;
+}
+
+static void gf_power_off_work(struct work_struct *work)
+{
+	struct gf_dev *gf_dev = container_of(to_delayed_work(work),
+					     struct gf_dev, power_off_work);
+
+	mutex_lock(&device_list_lock);
+	/* A reopen and close may have rearmed the timer while we waited. */
+	if (gf_dev->devt && !gf_dev->users &&
+	    !delayed_work_pending(&gf_dev->power_off_work))
+		gf_regulator_set(gf_dev, false);
+	mutex_unlock(&device_list_lock);
+}
+
 static long gf_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
-	struct gf_dev *gf_dev = &gf;
-	gf_key_event_t gf_key_event = { 0 };
-#if defined(SUPPORT_NAV_EVENT)
-	gf_nav_code_t gf_nav_code = GF_NAV_NONE;
+	struct gf_dev *gf_dev = filp->private_data;
+	void __user *argp = (void __user *)arg;
+	gf_key_event_t key;
+#ifdef SUPPORT_NAV_EVENT
+	gf_nav_code_t nav;
 #endif
-	int retval = 0;
-	//int i;
-#if 1 // new_code_porting - added
-	u8 netlink_route = NETLINK_TEST;
 	struct gf_ioc_chip_info info;
-#endif
-#ifdef AP_CONTROL_CLK
-	unsigned int speed = 0;
-#endif
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_ENTRY();
-#endif
+	u8 netlink_route = NETLINK_TEST;
+	int ret = 0;
+
 	if (_IOC_TYPE(cmd) != GF_IOC_MAGIC)
 		return -ENODEV;
-
-	if (_IOC_DIR(cmd) & _IOC_READ)
-		retval =
-			!access_ok(VERIFY_WRITE, (void __user *)arg,
-					_IOC_SIZE(cmd));
-	if ((retval == 0) && (_IOC_DIR(cmd) & _IOC_WRITE))
-		retval =
-			!access_ok(VERIFY_READ, (void __user *)arg, _IOC_SIZE(cmd));
-	if (retval)
+	if ((_IOC_DIR(cmd) & _IOC_READ) &&
+	    !access_ok(VERIFY_WRITE, argp, _IOC_SIZE(cmd)))
+		return -EFAULT;
+	if ((_IOC_DIR(cmd) & _IOC_WRITE) &&
+	    !access_ok(VERIFY_READ, argp, _IOC_SIZE(cmd)))
 		return -EFAULT;
 
-	if(gf_dev->device_available == GF_DEVICE_NOT_AVAILABLE)
-	{
-		if((cmd == GF_IOC_POWER_ON) || (cmd == GF_IOC_POWER_OFF))
-		{
-			gf_dbg("power cmd\n");
-		}
-		else
-		{
-			gf_dbg("Sensor is power off currently. \n");
-			return -ENODEV;
-		}
+	/* Keep user memory accesses outside the device lock. */
+	switch (cmd) {
+	case GF_IOC_SENDKEY:
+		if (copy_from_user(&key, argp, sizeof(key)))
+			return -EFAULT;
+		break;
+#ifdef SUPPORT_NAV_EVENT
+	case GF_IOC_NAV_EVENT:
+		if (copy_from_user(&nav, argp, sizeof(nav)))
+			return -EFAULT;
+		break;
+#endif
+	case GF_IOC_CHIP_INFO:
+		if (copy_from_user(&info, argp, sizeof(info)))
+			return -EFAULT;
+		break;
+	}
+
+	mutex_lock(&device_list_lock);
+	if (!gf_dev->devt || (!gf_dev->device_available &&
+	    cmd != GF_IOC_POWER_ON && cmd != GF_IOC_POWER_OFF)) {
+		ret = -ENODEV;
+		goto out;
 	}
 
 	switch (cmd) {
-#if 1 // new_code_porting - added
-		case GF_IOC_INIT:
-			pr_info("%s GF_IOC_INIT .\n", __func__);
-			if (copy_to_user((void __user *) arg, (void *) &netlink_route,
-						sizeof(u8))) {
-				retval = -EFAULT;
-				break;
-			}
-			break;
-		case GF_IOC_EXIT:
-			pr_info("%s GF_IOC_EXIT .\n", __func__);
-			break;
+	case GF_IOC_DISABLE_IRQ:
+		gf_dev->irq_requested = false;
+		gf_disable_irq(gf_dev);
+		break;
+	case GF_IOC_ENABLE_IRQ:
+		gf_dev->irq_requested = true;
+		gf_enable_irq(gf_dev);
+		break;
+	case GF_IOC_RESET:
+		ret = gf_hw_reset(gf_dev, 1);
+		break;
+	case GF_IOC_SENDKEY:
+		input_report_key(gf_dev->input, GF_KEY_INPUT_PROGRAM, key.status);
+		input_sync(gf_dev->input);
+		break;
+#ifdef SUPPORT_NAV_EVENT
+	case GF_IOC_NAV_EVENT:
+		nav_event_input(gf_dev, nav);
+		break;
 #endif
-		case GF_IOC_DISABLE_IRQ:
-			gf_dbg("GF_IOC_DISABLE_IRQ");
-			gf_disable_irq(gf_dev);
-			break;
-		case GF_IOC_ENABLE_IRQ:
-			gf_dbg("GF_IOC_ENABLE_IRQ");
-			gf_enable_irq(gf_dev);
-			break;
-#if 0 // new_code_porting
-		case GF_IOC_SETSPEED:
-#if 0 // LGE_CHANGES - to reduce debugging log
-			gf_dbg("GF_IOC_SETSPEED");
-#ifdef AP_CONTROL_CLK
-			retval = __get_user(speed, (u32 __user *) arg);
-			if (retval == 0) {
-				if (speed > 12 * 1000 * 1000) {
-					gf_dbg("Set speed:%d is larger than 8Mbps.\n",	speed);
-				} else {
-					spi_clock_set(gf_dev, speed);
-				}
-			} else {
-				gf_dbg("Failed to get speed from user. retval = %d\n",	retval);
-			}
-#else
-			gf_dbg("This kernel doesn't support control clk in AP\n");
-#endif
-#endif
-#endif
-			break;
-		case GF_IOC_RESET:
-			gf_dbg("GF_IOC_RESET");
-			gf_hw_reset(gf_dev, 1);
-			break;
-#if 0 // new_code_porting
-		case GF_IOC_COOLBOOT:
-			gf_dbg("GF_IOC_COOLBOOT");
-			gf_power_off(gf_dev);
-			mdelay(5);
-			gf_power_on(gf_dev);
-			break;
-#endif
-		case GF_IOC_SENDKEY:
-			gf_dbg("GF_IOC_SENDKEY");
-			if (copy_from_user(&gf_key_event, (gf_key_event_t *)arg, sizeof(gf_key_event_t))) {
-				gf_dbg("Failed to copy data from user space.\n");
-				retval = -EFAULT;
-				break;
-			}
-			gf_key_event.key = GF_KEY_INPUT_PROGRAM;
-			gf_dbg("KEY=%d, gf_key.value = %d", gf_key_event.key, gf_key_event.status);
-			input_report_key(gf_dev->input, gf_key_event.key, gf_key_event.status);
-			input_sync(gf_dev->input);
-			break;
-
-#if defined(SUPPORT_NAV_EVENT)
-		case GF_IOC_NAV_EVENT:
-		    gf_dbg("%s GF_IOC_NAV_EVENT\n", __func__);
-		    if (copy_from_user(&gf_nav_code, (gf_nav_code_t *)arg, sizeof(gf_nav_code_t))) {
-			    gf_dbg("Failed to copy nav event from user to kernel\n");
-			    retval = -EFAULT;
-			    break;
-		    }
-		    nav_event_input(gf_dev, gf_nav_code);
-		    break;
-#endif
-		case GF_IOC_CLK_READY:
-#if 0 // LGE_CHANGES - to reduce debugging log
-			gf_dbg("GF_IOC_CLK_READY");
-#ifdef AP_CONTROL_CLK
-			//gfspi_ioctl_clk_enable(gf_dev);
-#else
-			gf_dbg("Doesn't support control clock.\n");
-#endif
-#endif
-			break;
-		case GF_IOC_CLK_UNREADY:
-#if 0 // LGE_CHANGES - to reduce debugging log
-			gf_dbg("GF_IOC_CLK_UNREADY");
-#ifdef AP_CONTROL_CLK
-			gfspi_ioctl_clk_disable(gf_dev);
-#else
-			gf_dbg("Doesn't support control clock.\n");
-#endif
-#endif
-			break;
-#if 0 // new_code_porting
-		case GF_IOC_PM_FBCABCK:
-			gf_dbg("GF_IOC_PM_FBCABCK");
-			__put_user(gf_dev->fb_black, (u8 __user *) arg);
-			break;
-#endif
-		case GF_IOC_POWER_ON:
-			gf_dbg("GF_IOC_POWER_ON");
-			if(gf_dev->device_available == GF_DEVICE_AVAILABLE)
-				gf_dbg("Sensor has already powered-on.\n");
-			else
-				gf_power_on(gf_dev);
-			gf_dev->device_available = GF_DEVICE_AVAILABLE;
-			break;
-		case GF_IOC_POWER_OFF:
-			gf_dbg("GF_IOC_POWER_OFF");
-			if(gf_dev->device_available == GF_DEVICE_NOT_AVAILABLE)
-				gf_dbg("Sensor has already powered-off.\n");
-			else
-				gf_power_off(gf_dev);
-			gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE;
-			break;
-#if 1 // new_code_porting - added
-		case GF_IOC_ENTER_SLEEP_MODE:
-			pr_info("%s GF_IOC_ENTER_SLEEP_MODE. \n", __func__);
-			break;
-		case GF_IOC_GET_FW_INFO:
-			pr_info("%s GF_IOC_GET_FW_INFO. \n", __func__);
-			break;
-		case GF_IOC_REMOVE:
-			pr_info("%s GF_IOC_REMOVE. \n", __func__);
-			break;
-		case GF_IOC_CHIP_INFO:
-			pr_info("%s GF_IOC_CHIP_INFO. \n", __func__);
-			if (copy_from_user(&info, (struct gf_ioc_chip_info *) arg,
-						sizeof(struct gf_ioc_chip_info))) {
-				retval = -EFAULT;
-				break;
-			}
-			pr_info(" vendor_id : 0x%x \n", info.vendor_id);
-			pr_info(" mode : 0x%x \n", info.mode);
-			pr_info(" operation: 0x%x \n", info.operation);
-#endif
-			break;
-		default:
-			gf_dbg("Unsupport cmd:0x%x\n", cmd);
-			break;
+	case GF_IOC_POWER_ON:
+		ret = gf_activate(gf_dev);
+		break;
+	case GF_IOC_POWER_OFF:
+		gf_deactivate(gf_dev);
+		ret = gf_regulator_set(gf_dev, false);
+		break;
+	case GF_IOC_CHIP_INFO:
+		dev_dbg(&gf_dev->spi->dev, "vendor %u mode %u operation %u\n",
+			info.vendor_id, info.mode, info.operation);
+		break;
+	case GF_IOC_INIT:
+	case GF_IOC_EXIT:
+	case GF_IOC_CLK_READY:
+	case GF_IOC_CLK_UNREADY:
+	case GF_IOC_ENTER_SLEEP_MODE:
+	case GF_IOC_GET_FW_INFO:
+	case GF_IOC_REMOVE:
+		break;
+	default:
+		dev_dbg(&gf_dev->spi->dev, "Unsupported cmd: 0x%x\n", cmd);
 	}
-#if 0 // LGE_CHANGES - to reduce debugging log
-	FUNC_EXIT();
-#endif
-	return retval;
+out:
+	mutex_unlock(&device_list_lock);
+	if (!ret && cmd == GF_IOC_INIT &&
+	    copy_to_user(argp, &netlink_route, sizeof(netlink_route)))
+		return -EFAULT;
+	return ret;
 }
 
 
@@ -760,11 +731,11 @@ static irqreturn_t gf_irq(int irq, void *handle)
 	gf_dbg("gf_irq \n");
 #endif
 	//wake_lock_timeout(&fp_wakelock, msecs_to_jiffies(1000));
-	struct gf_dev *gf_dev = &gf;
+	struct gf_dev *gf_dev = handle;
 	pm_wakeup_event(&gf_dev->spi->dev,1000);
 	sendnlmsg(&temp);
 #elif defined (GF_FASYNC)
-	struct gf_dev *gf_dev = &gf;
+	struct gf_dev *gf_dev = handle;
 
 	if (gf_dev->async)
 		kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
@@ -774,45 +745,34 @@ static irqreturn_t gf_irq(int irq, void *handle)
 }
 
 
+static void gf_free(struct kref *ref)
+{
+	kfree(container_of(ref, struct gf_dev, ref));
+}
+
 static int gf_open(struct inode *inode, struct file *filp)
 {
 	struct gf_dev *gf_dev;
-	int status = -ENXIO;
-
-	FUNC_ENTRY();
+	int ret = -ENXIO;
 
 	mutex_lock(&device_list_lock);
-
 	list_for_each_entry(gf_dev, &device_list, device_entry) {
-		if (gf_dev->devt == inode->i_rdev) {
-			gf_dbg("Found\n");
-			status = 0;
+		if (gf_dev->devt != inode->i_rdev)
+			continue;
+
+		ret = nonseekable_open(inode, filp);
+		if (ret)
 			break;
-		}
-	}
-
-	if (status == 0) {
-		if (status == 0) {
-			gf_dev->users++;
-			filp->private_data = gf_dev;
-			nonseekable_open(inode, filp);
-			gf_dbg("Succeed to open device. irq = %d\n",
-					gf_dev->irq);
-			if (gf_dev->users == 1)
-				gf_enable_irq(gf_dev);
-
-			gf_power_on(gf_dev);
-			gf_hw_reset(gf_dev, 5);
-			//add by jicai 20161019  disable_irq to solve  always interrupt
-			gf_disable_irq(gf_dev);
-			gf_dev->device_available = GF_DEVICE_AVAILABLE;
-		}
-	} else {
-		gf_dbg("No device for minor %d\n", iminor(inode));
+		ret = gf_activate(gf_dev);
+		if (ret)
+			break;
+		kref_get(&gf_dev->ref);
+		gf_dev->users++;
+		filp->private_data = gf_dev;
+		break;
 	}
 	mutex_unlock(&device_list_lock);
-	FUNC_EXIT();
-	return status;
+	return ret;
 }
 
 #ifdef GF_FASYNC
@@ -831,27 +791,20 @@ static int gf_fasync(int fd, struct file *filp, int mode)
 
 static int gf_release(struct inode *inode, struct file *filp)
 {
-	struct gf_dev *gf_dev;
-	int status = 0;
+	struct gf_dev *gf_dev = filp->private_data;
 
-	FUNC_ENTRY();
 	mutex_lock(&device_list_lock);
-	gf_dev = filp->private_data;
 	filp->private_data = NULL;
-
-	/*last close?? */
-	gf_dev->users--;
-	if (!gf_dev->users) {
-
-		gf_dbg("disble_irq. irq = %d\n", gf_dev->irq);
-		gf_disable_irq(gf_dev);
-
-		gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE;
-		gf_power_off(gf_dev);
+	if (!--gf_dev->users && gf_dev->devt) {
+		gf_dev->irq_requested = false;
+		gf_deactivate(gf_dev);
+		if (gf_dev->power_on)
+			mod_delayed_work(system_wq, &gf_dev->power_off_work,
+					 msecs_to_jiffies(GF_POWER_OFF_DELAY_MS));
 	}
 	mutex_unlock(&device_list_lock);
-	FUNC_EXIT();
-	return status;
+	kref_put(&gf_dev->ref, gf_free);
+	return 0;
 }
 
 static const struct file_operations gf_fops = {
@@ -874,125 +827,58 @@ static const struct file_operations gf_fops = {
 #endif
 };
 
+static int goodix_fb_state_chg_callback(struct notifier_block *nb,
+		unsigned long val, void *data)
+{
+	struct gf_dev *gf_dev = container_of(nb, struct gf_dev, notifier);
+	bool black, changed;
+#ifdef GF_NETLINK_ENABLE
+	char event;
+#endif
 #ifdef GF_CUSTOM_NOTIFIER
-static int goodix_fb_state_chg_callback(struct notifier_block *nb,
-		unsigned long val, void *data)
-{
-	struct gf_dev *gf_dev;
-	struct lge_panel_notifier *evdata = (struct lge_panel_notifier *) data;
-	int blank;
-#if defined(GF_NETLINK_ENABLE) // fixed build error - label 'temp' defined but not used [-Wunused-label]
-	char temp = 0;
-#endif
-	if (val != LGE_PANEL_EVENT_BLANK)
-		return 0;
+	struct lge_panel_notifier *evdata = data;
 
-	gf_dev = container_of(nb, struct gf_dev, notifier);
-	if (evdata && val == LGE_PANEL_EVENT_BLANK && gf_dev) {
-		blank = evdata->state;
-		gf_dbg("[info] %s go to the goodix_fb_state_chg_callback val=[%d], blank=[%d]\n", __func__, (int)val, blank);
-		switch (blank) {
-			case LGE_PANEL_STATE_LP1: // U2_UNBLANK @ AOD
-			case LGE_PANEL_STATE_LP2: // U2_BLANK @ AOD
-			case LGE_PANEL_STATE_BLANK: // U0, BLANK
-				if (gf_dev->device_available == GF_DEVICE_AVAILABLE) {
-					if (gf_dev->fb_black == 1) { break; } // it is already off status
-					gf_dev->fb_black = 1;
-#if defined(GF_NETLINK_ENABLE)
-					temp = GF_NET_EVENT_FB_BLACK;
-					sendnlmsg(&temp);
-#elif defined (GF_FASYNC)
-					if (gf_dev->async) {
-						kill_fasync(&gf_dev->async, SIGIO,
-								POLL_IN);
-					}
-#endif
-					enable_irq_wake(gf_dev->irq);
-					gf_dbg("[info] goodix_fb_state_chg_callback enable_irq_wake.\n");
-				}
-				break;
-			case LGE_PANEL_STATE_UNBLANK: // U3, UNBLANK
-
-				if (gf_dev->device_available == GF_DEVICE_AVAILABLE) {
-					if (gf_dev->fb_black == 0) { break; }
-					gf_dev->fb_black = 0;
-#if defined(GF_NETLINK_ENABLE)
-					temp = GF_NET_EVENT_FB_UNBLACK;
-					sendnlmsg(&temp);
-#elif defined (GF_FASYNC)
-					if (gf_dev->async) {
-						kill_fasync(&gf_dev->async, SIGIO,
-								POLL_IN);
-					}
-#endif
-					disable_irq_wake(gf_dev->irq);
-					gf_dbg("[info] goodix_fb_state_chg_callback disable_irq_wake.\n");
-				}
-				break;
-			default:
-				gf_dbg("%s defalut\n", __func__);
-				break;
-		}
+	if (val != LGE_PANEL_EVENT_BLANK || !evdata)
+		return NOTIFY_DONE;
+	switch (evdata->state) {
+	case LGE_PANEL_STATE_LP1:
+	case LGE_PANEL_STATE_LP2:
+	case LGE_PANEL_STATE_BLANK:
+		black = true;
+		break;
+	case LGE_PANEL_STATE_UNBLANK:
+		black = false;
+		break;
+	default:
+		return NOTIFY_DONE;
 	}
-	return NOTIFY_OK;
-}
 #else
-static int goodix_fb_state_chg_callback(struct notifier_block *nb,
-		unsigned long val, void *data)
-{
-	struct gf_dev *gf_dev;
 	struct fb_event *evdata = data;
-	unsigned int blank;
-#if defined(GF_NETLINK_ENABLE) // fixed build error - label 'temp' defined but not used [-Wunused-label]
-	char temp = 0;
-#endif
-	if (val != FB_EARLY_EVENT_BLANK)
-		return 0;
-	gf_dbg("[info] %s go to the goodix_fb_state_chg_callback value = %d\n",
-			__func__, (int)val);
-	gf_dev = container_of(nb, struct gf_dev, notifier);
-	if (evdata && evdata->data && val == FB_EARLY_EVENT_BLANK && gf_dev) {
-		blank = *(int *)(evdata->data);
-		switch (blank) {
-			case FB_BLANK_POWERDOWN:
-				if (gf_dev->device_available == GF_DEVICE_AVAILABLE) {
-					gf_dev->fb_black = 1;
-#if defined(GF_NETLINK_ENABLE)
-					temp = GF_NET_EVENT_FB_BLACK;
-					sendnlmsg(&temp);
-#elif defined (GF_FASYNC)
-					if (gf_dev->async) {
-						kill_fasync(&gf_dev->async, SIGIO,
-								POLL_IN);
-					}
-#endif
-				}
-				enable_irq_wake(gf_dev->irq);
-				break;
-			case FB_BLANK_UNBLANK:
 
-				if (gf_dev->device_available == GF_DEVICE_AVAILABLE) {
-					gf_dev->fb_black = 0;
-#if defined(GF_NETLINK_ENABLE)
-					temp = GF_NET_EVENT_FB_UNBLACK;
-					sendnlmsg(&temp);
-#elif defined (GF_FASYNC)
-					if (gf_dev->async) {
-						kill_fasync(&gf_dev->async, SIGIO,
-								POLL_IN);
-					}
+	if (val != FB_EARLY_EVENT_BLANK || !evdata || !evdata->data)
+		return NOTIFY_DONE;
+	if (*(int *)evdata->data != FB_BLANK_POWERDOWN &&
+	    *(int *)evdata->data != FB_BLANK_UNBLANK)
+		return NOTIFY_DONE;
+	black = *(int *)evdata->data == FB_BLANK_POWERDOWN;
 #endif
-				}
-				disable_irq_wake(gf_dev->irq);
-				break;
-			default:
-				gf_dbg("%s defalut\n", __func__);
-				break;
-		}
+
+	/* Track panel transitions even while the HAL has the sensor powered off. */
+	mutex_lock(&device_list_lock);
+	changed = gf_dev->fb_black != black;
+	gf_dev->fb_black = black;
+	if (gf_dev->device_available && changed) {
+#ifdef GF_NETLINK_ENABLE
+		event = black ? GF_NET_EVENT_FB_BLACK : GF_NET_EVENT_FB_UNBLACK;
+		sendnlmsg(&event);
+#elif defined(GF_FASYNC)
+		if (gf_dev->async)
+			kill_fasync(&gf_dev->async, SIGIO, POLL_IN);
+#endif
 	}
+	mutex_unlock(&device_list_lock);
 	return NOTIFY_OK;
 }
-#endif
 
 static struct notifier_block goodix_noti_block = {
 	.notifier_call = goodix_fb_state_chg_callback,
@@ -1004,74 +890,6 @@ static void gf_reg_key_kernel(struct gf_dev *gf_dev)
 	set_bit(EV_KEY, gf_dev->input->evbit);
 	for (i = 0; i < ARRAY_SIZE(key_input_map); i++)
 		set_bit(key_input_map[i].code, gf_dev->input->keybit);
-}
-
-static int gf_regulator_init(struct gf_dev *gf_dev)
-{
-	int error = 0;
-	struct regulator *vreg;
-
-	gf_dev->vreg = NULL;
-	vreg = regulator_get(&gf_dev->spi->dev, "goodix,vddio");
-	if (IS_ERR(vreg)) {
-		error = PTR_ERR(vreg);
-		gf_dbg("Regulator get failed, error=%d", error);
-		return error;
-	}
-
-
-	if (regulator_count_voltages(vreg) > 0) {
-		error = regulator_set_voltage(vreg,
-				gf_dev->vddio_uV, gf_dev->vddio_uV);
-		if (error) {
-			gf_dbg("regulator set_vtg failed error=%d", error);
-			goto err;
-		}
-	}
-
-#if 0
-	if(regulator_count_voltages(vreg) > 0) {
-		error = regulator_set_optimum_mode(vreg, 7000);
-		if(error < 0) {
-			gf_dbg("unable to set current");
-			goto err;
-		}
-	}
-#endif
-	gf_dev->vreg = vreg;
-	return error;
-err:
-	regulator_put(vreg);
-	return error;
-}
-
-static int gf_regulator_set(struct gf_dev *gf_dev, bool enable)
-{
-	int error = 0;
-
-	gf_dbg("power %s!!", (enable) ? "on" : "off");
-	gf_dbg(KERN_DEBUG ": [DEBUG] %s:%i %s gf_regulator_set(): power %s \n", __FILE__, __LINE__, __func__, (enable) ? "on" : "off");
-
-	if(enable) {
-		if(!gf_dev->power_on){
-			error = regulator_enable(gf_dev->vreg);
-			dev_info(&gf_dev->spi->dev, "[INFO] regulator_enable on \n");
-		}
-	} else {
-		if(gf_dev->power_on){
-			error = regulator_disable(gf_dev->vreg);
-			dev_info(&gf_dev->spi->dev, "[INFO] regulator_enable off \n");
-		}
-	}
-
-	if(error < 0)
-		dev_err(&gf_dev->spi->dev, "can't set(%d) regulator, error(%d)", enable, error);
-	else
-		gf_dev->power_on = enable;
-
-
-	dev_info(&gf_dev->spi->dev, "[INFO] regulator value : %d", regulator_get_voltage(gf_dev->vreg));
-	return error;
 }
 
 static ssize_t gf_show_qup_id(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1136,135 +954,26 @@ static const struct attribute_group gf_attr_group = {
 	.attrs = gf_attributes,
 };
 
-#if defined(USE_SPI_BUS)
-static int gf_initialize_device_data(struct gf_dev* gf_dev, struct spi_device *spi) {
-#elif defined(USE_PLATFORM_BUS)
-static int gf_initialize_device_data(struct gf_dev* gf_dev, struct platform_device *pdev ) {
-#endif
-	/* Initialize the driver data */
-	INIT_LIST_HEAD(&gf_dev->device_entry);
-#if defined(USE_SPI_BUS)
-    gf_dev->spi = spi;
-#elif defined(USE_PLATFORM_BUS)
-    gf_dev->spi = pdev;
-#endif
-	gf_dev->irq_gpio = -EINVAL;
-	gf_dev->reset_gpio = -EINVAL;
-	gf_dev->pwr_gpio = -EINVAL;
-	gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE;
-	gf_dev->fb_black = 0;
-	gf_dev->notifier = goodix_noti_block;
+static int gf_setup_regulator(struct gf_dev *gf_dev)
+{
+	struct device *dev = &gf_dev->spi->dev;
+	int ret;
 
-	mutex_init(&gf_dev->buf_lock);
-	mutex_init(&gf_dev->frame_lock);
-	spin_lock_init(&gf_dev->spi_lock);
-//	wake_lock_init(&fp_wakelock,WAKE_LOCK_SUSPEND,"fp_wakelock");
-	device_init_wakeup(&gf_dev->spi->dev, true);
-#ifdef GF_CUSTOM_NOTIFIER
-	if(lge_panel_notifier_register_client(&gf_dev->notifier)){
-#else
-	if(fb_register_client(&gf_dev->notifier)) {
-#endif
-		pr_err("%s: Unable to register goodix_noti_block notifier\n", __FUNCTION__);
-		return -GF_PERM_ERROR;
+	gf_dev->vreg = devm_regulator_get(dev, "goodix,vddio");
+	if (IS_ERR(gf_dev->vreg))
+		return PTR_ERR(gf_dev->vreg);
+	if (regulator_count_voltages(gf_dev->vreg) > 0) {
+		ret = regulator_set_voltage(gf_dev->vreg, gf_dev->vddio_uV,
+					    gf_dev->vddio_uV);
+		if (ret)
+			return ret;
 	}
-
-	return GF_NO_ERROR;
-
+	return gf_regulator_set(gf_dev, true);
 }
 
-#if 0
-static bool gf_check_chargerlogo_bootmode(struct gf_dev* gf_dev) {
-
-	if (lge_get_boot_mode() == LGE_BOOT_MODE_CHARGERLOGO) {
-		gf_dbg("CHARGERLOGO mode: skip probe");
-
-		mdelay(1);
-		gpio_set_value(gf_dev->reset_gpio, 0);
-		gpio_set_value(gf_dev->cs_gpio, 0);
-		mdelay(1);
-
-		gf_cleanup(gf_dev);
-#ifdef GF_CUSTOM_NOTIFIER
-		lge_panel_notifier_unregister_client(&gf_dev->notifier);
-#else
-		fb_unregister_client(&gf_dev->notifier);
-#endif
-		return true;
-	}
-	return false;
-
-}
-#endif
-
-#if 0
-static int gf_setup_spi_context(struct gf_dev* gf_dev, struct spi_device *spi) {
-
-	/* Enable spi clock */
-	if (gfspi_ioctl_clk_init(spi, gf_dev))
-		return -GF_PERM_ERROR;
-
-	if (gfspi_ioctl_clk_enable(gf_dev))
-		return -GF_PERM_ERROR;
-
-	spi_clock_set(gf_dev, 9600000);
-
-	gf_spi_setup(gf_dev, GF_SPI_HIGH_SPEED);
-
-	spi_set_drvdata(spi, gf_dev);
-
-	return GF_NO_ERROR;
-}
-#endif
-
-static int gf_setup_regulator(struct gf_dev* gf_dev) {
-	int status = GF_NO_ERROR;
-
-	if((status = gf_regulator_init(gf_dev)) < 0) {
-		dev_err(&gf_dev->spi->dev,"gf_regulator_init err\n");
-		return -GF_PERM_ERROR;
-	}
-
-	if((status = gf_regulator_set(gf_dev, true)))
-	{
-		dev_err(&gf_dev->spi->dev,"gf_regulator_set err\n");
-
-		return -GF_PERM_ERROR;
-	}
-	return GF_NO_ERROR;
-}
-
-
-#if 0
-static int gf_run_oem_test(struct gf_dev* gf_dev){
-	int ret = GF_NO_ERROR;
-
-	ret = gf_get_hw_id(gf_dev);
-	if(ret)
-	{
-		gf_dbg("%s gf_get_hw_id failed,probe failed!\n",__func__);
-		return -GF_PERM_ERROR;
-	}
-
-	ret = gf_check_rst(gf_dev);
-	if(ret)
-	{
-		gf_dbg("%s gf_check_rst failed,probe failed!\n",__func__);
-		return -GF_PERM_ERROR;
-	}
-
-	ret = gf_check_irq(gf_dev);
-	if(ret)
-	{
-		gf_dbg("%s gf_check_irq failed,probe failed!\n",__func__);
-		return -GF_PERM_ERROR;
-	}
-
-	return GF_NO_ERROR;
-}
-#endif
-
-static int gf_setup_input_device(struct gf_dev* gf_dev){
+static int gf_setup_input_device(struct gf_dev *gf_dev)
+{
+	int ret;
 
 	/*input device subsystem */
 	gf_dev->input = input_allocate_device();
@@ -1277,32 +986,30 @@ static int gf_setup_input_device(struct gf_dev* gf_dev){
 
 	input_set_drvdata(gf_dev->input, gf_dev);
 
-	if (input_register_device(gf_dev->input)) {
+	gf_reg_key_kernel(gf_dev);
+	ret = input_register_device(gf_dev->input);
+	if (ret) {
 		gf_dbg("Failed to register GF as input device.\n");
 		input_free_device(gf_dev->input);
-		return -ENOMEM;
+		return ret;
 	}
 
 	return GF_NO_ERROR;
 }
 
-static int gf_setup_irq_pin(struct gf_dev* gf_dev){
+static int gf_setup_irq_pin(struct gf_dev *gf_dev)
+{
 	int ret;
+
 	gf_dev->irq = gf_irq_num(gf_dev);
+	if (gf_dev->irq < 0)
+		return gf_dev->irq;
 	ret = request_threaded_irq(gf_dev->irq, NULL, gf_irq,
-			IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-			"gf", gf_dev);
-	if (!ret) {
-		gf_dbg("%s called enable_irq_wake.\n",__func__);
+				   IRQF_TRIGGER_RISING | IRQF_ONESHOT,
+				   "gf", gf_dev);
+	if (!ret)
 		disable_irq(gf_dev->irq);
-		enable_irq(gf_dev->irq);
-
-		gf_dev->irq_enabled = 1;
-		enable_irq_wake(gf_dev->irq);
-		gf_disable_irq(gf_dev);
-	}
 	return ret;
-
 }
 
 static int gf_setup_lge_input_device(struct gf_dev* gf_dev){
@@ -1323,12 +1030,13 @@ static int gf_setup_lge_input_device(struct gf_dev* gf_dev){
 	if(status) {
 		gf_dbg("[ERROR] nput_register_device failed.\n");
 		input_free_device(gf_dev->lge_input);
-		return -ENOMEM;
+		return status;
 	}
-	if(sysfs_create_group(&gf_dev->lge_input->dev.kobj, &gf_attr_group)) {
+	status = sysfs_create_group(&gf_dev->lge_input->dev.kobj, &gf_attr_group);
+	if (status) {
 		gf_dbg("[ERROR] sysfs_create_group failed.\n");
 		input_unregister_device(gf_dev->lge_input);
-		return -ENOMEM;
+		return status;
 	}
 	return status;
 }
@@ -1358,6 +1066,9 @@ static int gf_make_device_node(struct gf_dev* gf_dev) {
 	if (status == GF_NO_ERROR) {
 		set_bit(minor, minors);
 		list_add(&gf_dev->device_entry, &device_list);
+		/* Allow for HAL startup without cycling power after probe. */
+		schedule_delayed_work(&gf_dev->power_off_work,
+				      msecs_to_jiffies(GF_PROBE_GRACE_MS));
 	} else {
 		gf_dev->devt = 0;
 	}
@@ -1367,217 +1078,130 @@ static int gf_make_device_node(struct gf_dev* gf_dev) {
 
 }
 
-static int gf_get_alloc_gbuffer(struct gf_dev* gf_dev) {
-	gf_dev->gBuffer = kzalloc(bufsiz + GF_RDATA_OFFSET, GFP_KERNEL);
-	if(gf_dev->gBuffer == NULL) {
+static void gf_unregister_notifier(struct gf_dev *gf_dev)
+{
+#ifdef GF_CUSTOM_NOTIFIER
+	lge_panel_notifier_unregister_client(&gf_dev->notifier);
+#else
+	fb_unregister_client(&gf_dev->notifier);
+#endif
+}
+
+static void gf_unregister_inputs(struct gf_dev *gf_dev)
+{
+	sysfs_remove_group(&gf_dev->lge_input->dev.kobj, &gf_attr_group);
+	input_unregister_device(gf_dev->lge_input);
+	input_unregister_device(gf_dev->input);
+}
+
+#if defined(USE_SPI_BUS)
+static int gf_probe(struct spi_device *bus_dev)
+#elif defined(USE_PLATFORM_BUS)
+static int gf_probe(struct platform_device *bus_dev)
+#endif
+{
+	struct device *dev = &bus_dev->dev;
+	struct gf_dev *gf_dev;
+	int ret;
+
+	/* Open files can outlive the bus device on unbind. */
+	gf_dev = kzalloc(sizeof(*gf_dev), GFP_KERNEL);
+	if (!gf_dev)
 		return -ENOMEM;
-	}
-	return GF_NO_ERROR;
-}
+	kref_init(&gf_dev->ref);
+	gf_dev->spi = bus_dev;
+	gf_dev->pwr_gpio = -EINVAL;
+	gf_dev->notifier = goodix_noti_block;
+	mutex_init(&gf_dev->buf_lock);
+	mutex_init(&gf_dev->frame_lock);
+	spin_lock_init(&gf_dev->spi_lock);
+	INIT_DELAYED_WORK(&gf_dev->power_off_work, gf_power_off_work);
 
-#if 0
-static void gf_set_chip_gpio_status(struct gf_dev* gf_dev, int err) {
-
-	gf_dbg("%s: [%d]\n", __FUNCTION__, err);
-	if(err == GF_NO_ERROR) {
-		gfspi_ioctl_clk_disable(gf_dev);
-		mdelay(1);
-		gpio_set_value(gf_dev->cs_gpio, 0);
-		mdelay(1);
-		return;
+	ret = gf_parse_dts(gf_dev);
+	if (ret)
+		goto err_put;
+	ret = gf_setup_regulator(gf_dev);
+	if (ret)
+		goto err_put;
+	ret = gf_hw_reset(gf_dev, 0);
+	if (ret)
+		goto err_power;
+	gf_dev->gBuffer = devm_kzalloc(dev, bufsiz + GF_RDATA_OFFSET, GFP_KERNEL);
+	if (!gf_dev->gBuffer) {
+		ret = -ENOMEM;
+		goto err_power;
 	}
-
-	if(err == GF_PERM_ERROR) {
-		mdelay(1);
-		gpio_set_value(gf_dev->reset_gpio, 0);
-		gpio_set_value(gf_dev->cs_gpio, 0);
-		mdelay(1);
-		return;
+	ret = gf_setup_input_device(gf_dev);
+	if (ret)
+		goto err_power;
+	ret = gf_setup_lge_input_device(gf_dev);
+	if (ret) {
+		input_unregister_device(gf_dev->input);
+		goto err_power;
 	}
-}
+	ret = device_init_wakeup(dev, true);
+	if (ret)
+		goto err_inputs;
+	ret = gf_setup_irq_pin(gf_dev);
+	if (ret)
+		goto err_wakeup;
+#ifdef GF_CUSTOM_NOTIFIER
+	ret = lge_panel_notifier_register_client(&gf_dev->notifier);
+#else
+	ret = fb_register_client(&gf_dev->notifier);
 #endif
+	if (ret)
+		goto err_irq;
+
+	ret = gf_make_device_node(gf_dev);
+	if (ret)
+		goto err_notifier;
+	dev_set_drvdata(dev, gf_dev);
+	return 0;
+
+err_notifier:
+	gf_unregister_notifier(gf_dev);
+err_irq:
+	free_irq(gf_dev->irq, gf_dev);
+err_wakeup:
+	device_init_wakeup(dev, false);
+err_inputs:
+	gf_unregister_inputs(gf_dev);
+err_power:
+	gf_regulator_set(gf_dev, false);
+err_put:
+	if (ret != -EPROBE_DEFER)
+		dev_err(dev, "Goodix probe failed: %d\n", ret);
+	kref_put(&gf_dev->ref, gf_free);
+	return ret;
+}
 
 #if defined(USE_SPI_BUS)
-static int gf_probe(struct spi_device *spi)
+static int gf_remove(struct spi_device *bus_dev)
 #elif defined(USE_PLATFORM_BUS)
-static int gf_probe(struct platform_device *pdev)
+static int gf_remove(struct platform_device *bus_dev)
 #endif
 {
-	struct gf_dev *gf_dev = &gf;
+	struct device *dev = &bus_dev->dev;
+	struct gf_dev *gf_dev = dev_get_drvdata(dev);
+	dev_t devt = gf_dev->devt;
 
-	FUNC_ENTRY();
-
-#if defined(USE_SPI_BUS)
-	if(gf_initialize_device_data(gf_dev, spi)) {
-#elif defined(USE_PLATFORM_BUS)
-	if(gf_initialize_device_data(gf_dev, pdev)) {
-#endif
-		goto error;
-	}
-
-	if (gf_parse_dts(gf_dev))
-	{
-		gf_dbg("gf_parse_dts error!");
-		goto error_parse_dts;
-	}
-#if 0
-	if(gf_check_chargerlogo_bootmode(gf_dev)) {
-		gf_dbg("gf_check_chargerlogo_bootmode skip probe!");
-		return GF_NO_ERROR;
-	}
-#endif
-	if(gf_setup_regulator(gf_dev)) {
-		goto error_setup_regulator;
-	}
-
-	gf_hw_reset(gf_dev, 0);
-
-	if(gf_make_device_node(gf_dev)) {
-		goto error_make_device_node;
-	}
-
-	if(gf_get_alloc_gbuffer(gf_dev)) {
-		goto error_get_alloc_gbuffer;
-	}
-
-	if(gf_setup_input_device(gf_dev)) {
-		goto error_setup_input_device;
-	}
-
-	if(gf_setup_lge_input_device(gf_dev)) {
-		goto error_setup_lge_input_device;
-	}
-
-#if 0	
-	if(gf_setup_spi_context(gf_dev, spi)) {
-		goto error_setup_spi_context;
-	}
-#endif
-
-	gf_reg_key_kernel(gf_dev);
-
-	if(gf_setup_irq_pin(gf_dev)) {
-		goto error_setup_irq_pin;
-	}
-	
-#if 0
-	if(gf_run_oem_test(gf_dev)) {
-		goto error_run_oem_test;
-	}
-
-	gf_set_chip_gpio_status(gf_dev, GF_NO_ERROR);
-	gf_spi_write_word(gf_dev,GF_IRQ_CTRL2,0xFFFF);
-#endif 
-
-	FUNC_EXIT();
-	return GF_NO_ERROR;
-
-#if 0
-error_run_oem_test:
-	/* make sure ops on existing fds can abort cleanly */
-	if (gf_dev->irq)
-		free_irq(gf_dev->irq, gf_dev);
-#endif
-error_setup_irq_pin:
-#if 0
-	gfspi_ioctl_clk_disable(gf_dev);
-	gfspi_ioctl_clk_uninit(gf_dev);
-#endif
-
-#if 0
-error_setup_spi_context:
-	if (gf_dev->lge_input != NULL) {
-		sysfs_remove_group(&gf_dev->lge_input->dev.kobj, &gf_attr_group);
-		input_unregister_device(gf_dev->lge_input);
-	}
-#endif
-error_setup_lge_input_device:
-	if (gf_dev->input != NULL) {
-		input_unregister_device(gf_dev->input);
-	}
-error_setup_input_device:
-	if(gf_dev->gBuffer != NULL) {
-		kfree(gf_dev->gBuffer);
-	}
-error_get_alloc_gbuffer:
-	gf_dbg("device_destroy....");
 	mutex_lock(&device_list_lock);
 	list_del(&gf_dev->device_entry);
-	device_destroy(gf_class, gf_dev->devt);
-	clear_bit(MINOR(gf_dev->devt), minors);
-	mutex_unlock(&device_list_lock);
-error_make_device_node:
-error_setup_regulator:
-#if 0
-	gf_set_chip_gpio_status(gf_dev, GF_PERM_ERROR);
-#endif 
-	gf_cleanup(gf_dev);
-#if 1
-error_parse_dts:
-#ifdef GF_CUSTOM_NOTIFIER
-	lge_panel_notifier_unregister_client(&gf_dev->notifier);
-#else
-	fb_unregister_client(&gf_dev->notifier);
-#endif
-#endif
-error:
-	gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE; // ??
-//	wake_lock_destroy(&fp_wakelock);
-	gf_probe_fail = 1;
-	FUNC_EXIT();
-	return -GF_PERM_ERROR;
-}
-
-#if defined(USE_SPI_BUS)
-static int gf_remove(struct spi_device *spi)
-#elif defined(USE_PLATFORM_BUS)
-static int gf_remove(struct platform_device *pdev)
-#endif
-{
-	struct gf_dev *gf_dev = &gf;
-	FUNC_ENTRY();
-
-//	wake_lock_destroy(&fp_wakelock);
-	/* make sure ops on existing fds can abort cleanly */
-	if (gf_dev->irq)
-		free_irq(gf_dev->irq, gf_dev);
-
-	if (gf_dev->input != NULL)
-		input_unregister_device(gf_dev->input);
-	input_free_device(gf_dev->input);
-
-	/* prevent new opens */
-	mutex_lock(&device_list_lock);
-	list_del(&gf_dev->device_entry);
-	device_destroy(gf_class, gf_dev->devt);
-	clear_bit(MINOR(gf_dev->devt), minors);
-	if (gf_dev->users == 0)
-		gf_cleanup(gf_dev);
-	gf_dev->device_available = GF_DEVICE_NOT_AVAILABLE;
-#ifdef GF_CUSTOM_NOTIFIER
-	//lge_panel_notifier_unregister_client(&gf_dev->notifier);
-#else
-	//fb_unregister_client(&gf_dev->notifier);
-#endif
-#if 0
-	gfspi_ioctl_clk_uninit(gf_dev);
-#endif
-
-	if (gf_dev->users == 0) {
-		if(gf_dev->gBuffer)
-			kfree(gf_dev->gBuffer);
-	}
-	else {
-		gf_dbg("Not free_pages.\n");
-	}
-#ifdef GF_CUSTOM_NOTIFIER
-	lge_panel_notifier_unregister_client(&gf_dev->notifier);
-#else
-	fb_unregister_client(&gf_dev->notifier);
-#endif
+	gf_dev->devt = 0;
+	gf_deactivate(gf_dev);
 	mutex_unlock(&device_list_lock);
 
-	FUNC_EXIT();
+	cancel_delayed_work_sync(&gf_dev->power_off_work);
+	device_destroy(gf_class, devt);
+	clear_bit(MINOR(devt), minors);
+	gf_unregister_notifier(gf_dev);
+	free_irq(gf_dev->irq, gf_dev);
+	device_init_wakeup(dev, false);
+	gf_unregister_inputs(gf_dev);
+	gf_regulator_set(gf_dev, false);
+	dev_set_drvdata(dev, NULL);
+	kref_put(&gf_dev->ref, gf_free);
 	return 0;
 }
 
@@ -1647,7 +1271,7 @@ static void async_gf_init(void *data, async_cookie_t cookie)
 	gf_class = class_create(THIS_MODULE, CLASS_NAME);
 
 	if (IS_ERR(gf_class)) {
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+		unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 		gf_dbg("Failed to create class.\n");
 		FUNC_EXIT();
 		return;
@@ -1660,19 +1284,8 @@ static void async_gf_init(void *data, async_cookie_t cookie)
 #endif
 	if (status < 0) {
 		class_destroy(gf_class);
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+		unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 		gf_dbg("Failed to register SPI driver.\n");
-	}
-
-	if (gf_probe_fail) {
-		gf_dbg("%s: gf_probe_failed.... status = %d\n", __FUNCTION__, status);
-
-		mutex_lock(&device_list_lock);
-		class_destroy(gf_class);
-		unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
-		mutex_unlock(&device_list_lock);
-
-		FUNC_EXIT();
 		return;
 	}
 
@@ -1696,16 +1309,16 @@ module_init(gf_init);
 static void __exit gf_exit(void)
 {
 	FUNC_ENTRY();
-#ifdef GF_NETLINK_ENABLE
-	netlink_exit();
-#endif
 #if defined(USE_PLATFORM_BUS)
     platform_driver_unregister(&gf_driver);
 #elif defined(USE_SPI_BUS)
     spi_unregister_driver(&gf_driver);
 #endif
+#ifdef GF_NETLINK_ENABLE
+	netlink_exit();
+#endif
 	class_destroy(gf_class);
-	unregister_chrdev(SPIDEV_MAJOR, gf_driver.driver.name);
+	unregister_chrdev(SPIDEV_MAJOR, CHRD_DRIVER_NAME);
 	FUNC_EXIT();
 }
 
