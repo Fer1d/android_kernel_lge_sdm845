@@ -1074,6 +1074,7 @@ static int loop_configure(struct loop_device *lo, fmode_t mode,
 	loop_config_discard(lo);
 	loop_update_dio(lo);
 	loop_sysfs_init(lo);
+
 	size = get_loop_size(lo, file);
 	loop_set_size(lo, size);
 
