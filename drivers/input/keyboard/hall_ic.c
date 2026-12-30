@@ -13,7 +13,7 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
 	struct hallic_dev *hdev = (struct hallic_dev *)
 		dev_get_drvdata(dev);
 
-	return sprintf(buf, "%d\n", hdev->state);
+	return sprintf(buf, "%d\n", READ_ONCE(hdev->state));
 }
 
 static DEVICE_ATTR(state, S_IRUGO, state_show, NULL);
@@ -22,37 +22,15 @@ void hallic_set_state(struct hallic_dev *hdev, int state)
 {
 	char name_buf[40];
 	char state_buf[40];
-	char *read_buf;
-	char *uevent_message[3];
-	int offset = 0;
-	int length;
+	char *uevent_message[] = { name_buf, state_buf, NULL };
 
-	if (hdev->state != state) {
-		hdev->state = state;
+	if (hdev->state == state)
+		return;
 
-		read_buf = (char *)get_zeroed_page(GFP_KERNEL);
-		if (read_buf) {
-			snprintf(name_buf, sizeof(name_buf),
-				"SWITCH_NAME=%s", hdev->name);
-			uevent_message[offset++] = name_buf;
-
-			length = state_show(hdev->dev, NULL, read_buf);
-			if (length > 0) {
-				if (read_buf[length -1] == '\n')
-					read_buf[length -1] = 0;
-				snprintf(state_buf, sizeof(state_buf),
-					"SWITCH_STATE=%s", read_buf);
-				uevent_message[offset++] = state_buf;
-			}
-			uevent_message[offset] = NULL;
-			kobject_uevent_env(&hdev->dev->kobj, KOBJ_CHANGE, uevent_message);
-			free_page((unsigned long)read_buf);
-		} else {
-			pr_err("out of memory in hallic set state\n");
-			kobject_uevent(&hdev->dev->kobj, KOBJ_CHANGE);
-
-		}
-	}
+	WRITE_ONCE(hdev->state, state);
+	snprintf(name_buf, sizeof(name_buf), "SWITCH_NAME=%s", hdev->name);
+	snprintf(state_buf, sizeof(state_buf), "SWITCH_STATE=%d", state);
+	kobject_uevent_env(&hdev->dev->kobj, KOBJ_CHANGE, uevent_message);
 }
 
 static int create_hallic_class(void)
@@ -68,37 +46,35 @@ static int create_hallic_class(void)
 
 int hallic_register(struct hallic_dev *hdev)
 {
+	struct device *dev;
 	int ret;
 
-	if (!hdev) {
-		pr_err("%s : hallic register failed\n", __func__);
+	if (!hdev || !hdev->name)
 		return -EINVAL;
+	if (IS_ERR_OR_NULL(hallic_class))
+		return -ENODEV;
+
+	hdev->state = 0;
+	dev = device_create(hallic_class, NULL, MKDEV(0, 1), hdev, "%s",
+			    hdev->name);
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+
+	ret = device_create_file(dev, &dev_attr_state);
+	if (ret) {
+		device_unregister(dev);
+		return ret;
 	}
-
-	hdev->dev = device_create(hallic_class, NULL,
-			MKDEV(0, 1), NULL, hdev->name);
-       if (IS_ERR(hdev->dev))
-	       return PTR_ERR(hdev->dev);
-
-       ret = device_create_file(hdev->dev, &dev_attr_state);
-       if (ret < 0)
-	       goto err1;
-
-       dev_set_drvdata(hdev->dev, hdev);
-       hdev->state = 0;
-       return 0;
-
-err1:
-       device_remove_file(hdev->dev, &dev_attr_state);
-
-       return ret;
+	hdev->dev = dev;
+	return 0;
 }
 
 void hallic_unregister(struct hallic_dev *hdev)
 {
+	/* Both covers use the same dev_t; unregister the exact instance. */
 	device_remove_file(hdev->dev, &dev_attr_state);
-        dev_set_drvdata(hdev->dev, NULL);
-	device_destroy(hallic_class, MKDEV(0, 1));
+	device_unregister(hdev->dev);
+	hdev->dev = NULL;
 }
 
 static int __init hallic_class_init(void)

@@ -44,15 +44,25 @@
 
 #include <soc/qcom/lge/board_lge.h>
 
-struct hallic_dev sdev = {
-	.name = "smartcover",
-	.state = 0,
-};
+/* LG uses 222 as a private cover identifier, not an EV_SW code. */
+#define LGE_COVER_CODE 222
 
-struct hallic_dev ndev = {
-	.name = "nfccover",
-	.state = 0,
-};
+static const char *gpio_keys_cover_name(const struct gpio_keys_button *button)
+{
+	if (button->type != EV_SW || button->code != LGE_COVER_CODE ||
+	    !button->desc)
+		return NULL;
+	if (!strcmp(button->desc, "smart_cover"))
+		return "smartcover";
+	if (!strcmp(button->desc, "nfc_cover"))
+		return "nfccover";
+	return NULL;
+}
+
+static void gpio_keys_unregister_cover(void *data)
+{
+	hallic_unregister(data);
+}
 
 static bool hallic_check_hydra_name(void)
 {
@@ -71,6 +81,10 @@ struct gpio_button_data {
 	const struct gpio_keys_button *button;
 	struct input_dev *input;
 	struct gpio_desc *gpiod;
+#ifdef CONFIG_LGE_SUPPORT_HALLIC
+	struct hallic_dev cover;
+	struct mutex cover_lock;
+#endif
 
 	struct timer_list release_timer;
 	unsigned int release_delay;	/* in msecs, for IRQ-only buttons */
@@ -233,7 +247,8 @@ static ssize_t gpio_keys_attr_show_helper(struct gpio_keys_drvdata *ddata,
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
 
-		if (bdata->button->type != type)
+		if (bdata->button->type != type ||
+		    bdata->button->code >= n_events)
 			continue;
 
 		if (only_disabled && !bdata->disabled)
@@ -287,7 +302,8 @@ static ssize_t gpio_keys_attr_store_helper(struct gpio_keys_drvdata *ddata,
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
 
-		if (bdata->button->type != type)
+		if (bdata->button->type != type ||
+		    bdata->button->code >= n_events)
 			continue;
 
 		if (test_bit(bdata->button->code, bits) &&
@@ -302,7 +318,8 @@ static ssize_t gpio_keys_attr_store_helper(struct gpio_keys_drvdata *ddata,
 	for (i = 0; i < ddata->pdata->nbuttons; i++) {
 		struct gpio_button_data *bdata = &ddata->data[i];
 
-		if (bdata->button->type != type)
+		if (bdata->button->type != type ||
+		    bdata->button->code >= n_events)
 			continue;
 
 		if (test_bit(bdata->button->code, bits))
@@ -389,6 +406,26 @@ static struct attribute_group gpio_keys_attr_group = {
 	.attrs = gpio_keys_attrs,
 };
 
+#ifdef CONFIG_LGE_SUPPORT_HALLIC
+static void gpio_keys_report_cover(struct gpio_button_data *bdata)
+{
+	int state;
+
+	if (!bdata->cover.dev)
+		return;
+
+	/* Serialize the sample and notification with open and resume. */
+	mutex_lock(&bdata->cover_lock);
+	state = gpiod_get_value_cansleep(bdata->gpiod);
+	if (state < 0)
+		dev_err(bdata->input->dev.parent, "failed to read %s: %d\n",
+			bdata->cover.name, state);
+	else
+		hallic_set_state(&bdata->cover, state);
+	mutex_unlock(&bdata->cover_lock);
+}
+#endif
+
 static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 {
 	const struct gpio_keys_button *button = bdata->button;
@@ -396,44 +433,26 @@ static void gpio_keys_gpio_report_event(struct gpio_button_data *bdata)
 	unsigned int type = button->type ?: EV_KEY;
 	int state;
 
+#ifdef CONFIG_LGE_SUPPORT_HALLIC
+	if (bdata->cover.name) {
+		gpio_keys_report_cover(bdata);
+		return;
+	}
+#endif
 	state = gpiod_get_value_cansleep(bdata->gpiod);
 	if (state < 0) {
 		dev_err(input->dev.parent,
 			"failed to get gpio state: %d\n", state);
 		return;
 	}
-
 	if (type == EV_ABS) {
 		if (state)
 			input_event(input, type, button->code, button->value);
 	} else {
 		input_event(input, type, button->code, state);
-		pr_err("gpio_keys_report_event: code(%d), value(%d)\n",button->code, state);
 #ifdef CONFIG_LGE_HANDLE_PANIC
 		lge_gen_key_panic(button->code, state);
 #endif
-#ifdef CONFIG_LGE_SUPPORT_HALLIC
-		if (!strncmp(bdata->button->desc, "smart_cover", 11)){
-			if (sdev.state != !!state) {
-				hallic_set_state(&sdev, state);
-				pr_err("[Display] smart_cover state switched to %s \n", (state ? "CLOSE" : "OPEN"));
-			} else {
-				pr_err("%s: discard wrong smart_cover irq %s \n", __func__, (state ? "CLOSE" : "OPEN"));
-				return;
-			}
-		}
-
-		if (!strncmp(bdata->button->desc, "nfc_cover", 9)){
-			if (ndev.state != !!state) {
-				hallic_set_state(&ndev, state);
-				pr_err("[Display] nfc_cover state switched to %s \n", (state ? "CLOSE" : "OPEN"));
-			} else {
-				pr_err("%s: discard wrong nfc_cover irq %s \n", __func__, (state ? "CLOSE" : "OPEN"));
-				return;
-			}
-		}
-#endif
-
 	}
 	input_sync(input);
 }
@@ -571,21 +590,6 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 				bdata->software_debounce =
 						button->debounce_interval;
 		}
-#ifdef CONFIG_LGE_SUPPORT_HALLIC
-		if (bdata->button->desc != NULL) {
-			if (!strncmp(bdata->button->desc, "smart_cover", 11)) {
-				hallic_register(&sdev);
-				pr_err("smart_cover_dev switch registration success\n");
-			}
-		}
-
-		if (bdata->button->desc != NULL) {
-			if (!strncmp(bdata->button->desc, "nfc_cover", 9)) {
-				hallic_register(&ndev);
-				pr_err("hallic_dev switch registration success\n");
-			}
-		}
-#endif
 
 		if (button->irq) {
 			bdata->irq = button->irq;
@@ -626,7 +630,19 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 		irqflags = 0;
 	}
 
-	input_set_capability(input, button->type ?: EV_KEY, button->code);
+#ifdef CONFIG_LGE_SUPPORT_HALLIC
+	bdata->cover.name = gpio_keys_cover_name(button);
+	if (bdata->cover.name) {
+		mutex_init(&bdata->cover_lock);
+		error = hallic_register(&bdata->cover);
+		if (!error)
+			error = devm_add_action_or_reset(dev,
+					gpio_keys_unregister_cover, &bdata->cover);
+		if (error)
+			dev_err(dev, "Failed to register %s: %d\n", desc, error);
+	} else
+#endif
+		input_set_capability(input, button->type ?: EV_KEY, button->code);
 
 	/*
 	 * Install custom action to cancel release timer and
@@ -655,6 +671,11 @@ static int gpio_keys_setup_key(struct platform_device *pdev,
 		return error;
 	}
 
+#ifdef CONFIG_LGE_SUPPORT_HALLIC
+	/* Publish the initial cover state without waiting for an input open. */
+	if (bdata->cover.name)
+		gpio_keys_report_cover(bdata);
+#endif
 	return 0;
 }
 
