@@ -366,6 +366,18 @@ config LGE_PERF_SCHEDUTIL_COMPAT
 	  this value to zero, disabling both rate limits. Leave this off to
 	  preserve the separate up and down delays on stock firmware.
 
+config LGE_PERF_SCHED_BOOST_COMPAT
+	bool "Legacy LG global sched_boost interface"
+	depends on MACH_LGE && ARCH_SDM845 && PROC_SYSCTL && CPU_BOOST=n
+	depends on SCHED_WALT && SCHED_CORE_CTL && SCHED_TUNE && CGROUP_SCHEDTUNE
+	default n
+	help
+	  Allow the stock performance service to request a global scheduler
+	  boost through /proc/sys/kernel/sched_boost. Only modes 1 and 3 are
+	  available. Mode 2 cannot reliably restore SchedTune group settings.
+	  Write zero to release a mode before selecting another. Leave this
+	  off unless testing the vendor boost and release sequence.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help

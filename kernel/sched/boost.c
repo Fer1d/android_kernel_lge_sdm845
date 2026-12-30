@@ -113,21 +113,37 @@ static bool verify_boost_params(int old_val, int new_val)
 	return !(!!old_val == !!new_val);
 }
 
-static void _sched_set_boost(int old_val, int type)
+static int _sched_set_boost(int old_val, int type, bool from_sysctl)
 {
+	int ret;
+
+	/*
+	 * SchedTune stops restoring at the first free group slot. Removing
+	 * a group while boosted can strand later groups with boost disabled.
+	 * Leave this mode to the existing kernel API until that is fixed.
+	 */
+	if (from_sysctl && (type == CONSERVATIVE_BOOST ||
+			    old_val == CONSERVATIVE_BOOST))
+		return -EOPNOTSUPP;
+
 	switch (type) {
 	case NO_BOOST:
-		if (old_val == FULL_THROTTLE_BOOST)
-			core_ctl_set_boost(false);
-		else if (old_val == CONSERVATIVE_BOOST)
+		if (old_val == FULL_THROTTLE_BOOST) {
+			ret = core_ctl_set_boost(false);
+			if (ret && from_sysctl)
+				return ret;
+		} else if (old_val == CONSERVATIVE_BOOST) {
 			restore_cgroup_boost_settings();
-		else
+		} else {
 			update_freq_aggregate_threshold(
 				freq_aggr_threshold_backup);
+		}
 		break;
 
 	case FULL_THROTTLE_BOOST:
-		core_ctl_set_boost(true);
+		ret = core_ctl_set_boost(true);
+		if (ret && from_sysctl)
+			return ret;
 		boost_kick_cpus();
 		break;
 
@@ -143,12 +159,13 @@ static void _sched_set_boost(int old_val, int type)
 
 	default:
 		WARN_ON(1);
-		return;
+		return -EINVAL;
 	}
 
 	set_boost_policy(type);
 	sysctl_sched_boost = type;
 	trace_sched_set_boost(type);
+	return 0;
 }
 
 void sched_boost_parse_dt(void)
@@ -175,7 +192,7 @@ int sched_set_boost(int type)
 	mutex_lock(&boost_mutex);
 
 	if (verify_boost_params(sysctl_sched_boost, type))
-		_sched_set_boost(sysctl_sched_boost, type);
+		_sched_set_boost(sysctl_sched_boost, type, false);
 	else
 		ret = -EINVAL;
 
@@ -183,33 +200,46 @@ int sched_set_boost(int type)
 	return ret;
 }
 
+#ifdef CONFIG_LGE_PERF_SCHED_BOOST_COMPAT
 int sched_boost_handler(struct ctl_table *table, int write,
 		void __user *buffer, size_t *lenp,
 		loff_t *ppos)
 {
-	int ret;
-	unsigned int *data = (unsigned int *)table->data;
-	unsigned int old_val;
+	struct ctl_table tmp = *table;
+	size_t len = *lenp;
+	int old_val, requested, ret;
+
+	/* proc_get_long() uses simple_strtoul(), which can wrap on overflow. */
+	if (write && len > 9)
+		return -EINVAL;
 
 	mutex_lock(&boost_mutex);
 
-	old_val = *data;
-	ret = proc_dointvec_minmax(table, write, buffer, lenp, ppos);
-
+	old_val = sysctl_sched_boost;
+	requested = old_val;
+	tmp.data = &requested;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
 	if (ret || !write)
 		goto done;
 
-	if (verify_boost_params(old_val, *data)) {
-		_sched_set_boost(old_val, *data);
-	} else {
-		*data = old_val;
+	/* Reject a valid prefix followed by another token. */
+	if (*lenp != len) {
 		ret = -EINVAL;
+		goto done;
 	}
+	if (requested == old_val)
+		goto done;
+
+	if (!verify_boost_params(old_val, requested))
+		ret = -EINVAL;
+	else
+		ret = _sched_set_boost(old_val, requested, true);
 
 done:
 	mutex_unlock(&boost_mutex);
 	return ret;
 }
+#endif
 
 int sched_boost(void)
 {
