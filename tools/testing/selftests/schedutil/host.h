@@ -6,6 +6,16 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <errno.h>
+#include <string.h>
+#include <stdlib.h>
+#include <sys/types.h>
+
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define PAGE_SIZE 4096
+#define scnprintf snprintf
+#define kzalloc(size, flags) calloc(1, size)
+#define have_governor_per_policy() true
 
 typedef uint64_t u64;
 typedef int64_t s64;
@@ -27,15 +37,19 @@ typedef int raw_spinlock_t;
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define DEFINE_PER_CPU(t, name) t name[2]
 #define per_cpu(array, cpu) array[cpu]
-#define for_each_cpu(j, mask) for ((j) = 0; (j) < *(mask); ++(j))
+#define for_each_cpu(j, mask) for ((j) = 0; (unsigned)(j) < *(mask); ++(j))
 #define trace_sugov_util_update(...) ((void)0)
 #define TICK_NSEC 10000000
 #define NSEC_PER_SEC 1000000000
 #define sched_ravg_window 20000000
 #define sched_ktime_clock() 2000
 #define tick_nohz_get_idle_calls() 1
-struct list_head {};
-struct gov_attr_set {};
+struct list_head { struct list_head *next; };
+struct gov_attr_set { struct list_head policy_list; };
+#define list_for_each_entry(pos, head, member) \
+	for (struct list_head *node = (head)->next; \
+	     node != (head) && ((pos) = container_of(node, __typeof__(*(pos)), member)); \
+	     node = node->next)
 struct task_struct { unsigned long clamp[2]; };
 struct rq {
 	struct { struct { unsigned long util_avg; } avg; } cfs;
@@ -53,7 +67,8 @@ static bool sysctl_sched_use_walt_cpu_util;
 
 struct cpufreq_policy {
 	struct { unsigned max_freq; } cpuinfo;
-	unsigned cur, *cpus, *related_cpus;
+	unsigned cur, cpu, *cpus, *related_cpus;
+	void *governor_data;
 	bool fast_switch_enabled;
 };
 static unsigned actual, requested, resolves, switches, targets;

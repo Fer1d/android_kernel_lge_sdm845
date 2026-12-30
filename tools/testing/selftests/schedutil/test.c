@@ -6,7 +6,7 @@ static void test_callbacks(bool shared)
 		.cpuinfo.max_freq = 2000, .cur = 300, .fast_switch_enabled = true,
 		.cpus = &online, .related_cpus = &related,
 	};
-	struct sugov_tunables tunables = { .hispeed_load = 90 };
+	struct sugov_tunables tunables = { .hispeed_load = 90, .iowait_boost_enable = true };
 	struct sugov_policy sg = {
 		.policy = &policy, .tunables = &tunables, .next_freq = UINT_MAX,
 		.min_rate_limit_ns = 100, .up_rate_delay_ns = 100,
@@ -90,10 +90,84 @@ static void test_callbacks(bool shared)
 	assert(!sg.work_lock.held && !sg.update_lock);
 }
 
+static void test_iowait(bool shared)
+{
+	unsigned online = shared ? 2 : 1, related = 2;
+	struct sugov_tunables tunables = { 0 };
+	struct gov_attr_set *attrs = &tunables.attr_set;
+	struct cpufreq_policy policy = {
+		.cpuinfo.max_freq = 2000, .fast_switch_enabled = true,
+		.cpus = &online, .related_cpus = &related,
+	};
+	struct sugov_policy sg = {
+		.policy = &policy, .tunables = &tunables, .next_freq = UINT_MAX,
+		.min_rate_limit_ns = 100, .avg_cap = 1024,
+	};
+	struct update_util_data *hook = &sugov_cpu[0].update_util;
+	void (*update)(struct update_util_data *, u64, unsigned) =
+		shared ? sugov_update_shared : sugov_update_single;
+	char buf[PAGE_SIZE];
+
+	policy.governor_data = &sg;
+	attrs->policy_list.next = &sg.tunables_hook;
+	sg.tunables_hook.next = &attrs->policy_list;
+	init_defaults(&tunables);
+	assert(iowait_boost_enable_show(attrs, buf) == 2 && !strcmp(buf, "1\n"));
+	for (unsigned i = 0; i < related; i++) {
+		rqs[i] = (struct rq){ .load = 128, .cap = 1024, .clamp = { 0, 1024 } };
+		sugov_cpu[i] = (struct sugov_cpu){
+			.sg_policy = &sg, .cpu = i, .max = 1024,
+			.iowait_boost_max = 2000, .last_update = 1000,
+		};
+	}
+	update(hook, 1000, SCHED_CPUFREQ_IOWAIT);
+	assert(sg.next_freq == 2000 && sugov_cpu[0].iowait_boost == 1000);
+	/* Rate-limited events retain a full boost until disable drains it. */
+	update(hook, 1001, SCHED_CPUFREQ_IOWAIT);
+	assert(!sg.update_lock && sugov_cpu[0].iowait_boost == 2000);
+	sugov_cpu[1].iowait_boost = 1000;
+	assert(iowait_boost_enable_store(attrs, "?", 1) == -EINVAL);
+	assert(iowait_boost_enable_store(attrs, "1", 1) == 1);
+	assert(tunables.iowait_boost_enable && sugov_cpu[0].iowait_boost == 2000);
+	assert(iowait_boost_enable_store(attrs, "off\n", 4) == 4);
+	assert(!sg.update_lock && !sugov_cpu[0].iowait_boost && !sugov_cpu[1].iowait_boost);
+	assert(iowait_boost_enable_show(attrs, buf) == 2 && !strcmp(buf, "0\n"));
+	/* No callback between disable and re-enable: nothing may replay. */
+	assert(iowait_boost_enable_store(attrs, "on", 2) == 2);
+	update(hook, 1002, SCHED_CPUFREQ_UCLAMP);
+	assert(sg.next_freq == 312);
+	assert(iowait_boost_enable_store(attrs, "0", 1) == 1);
+	update(hook, 1003, SCHED_CPUFREQ_UCLAMP | SCHED_CPUFREQ_IOWAIT);
+	assert(!sugov_cpu[0].iowait_boost && sg.next_freq == 312);
+	/* Even a residual visible during disable must not raise demand. */
+	sugov_cpu[online - 1].iowait_boost = 2000;
+	update(hook, 1004, SCHED_CPUFREQ_UCLAMP);
+	assert(sg.next_freq == 312);
+	rqs[0].clamp[UCLAMP_MAX] = 512;
+	update(hook, 1005, SCHED_CPUFREQ_UCLAMP);
+	assert(sg.next_freq == 312);
+	assert(iowait_boost_enable_store(attrs, "0", 1) == 1);
+	assert(!sugov_cpu[online - 1].iowait_boost);
+
+	for (int enabled = 0; enabled <= 1; enabled++) {
+		assert(iowait_boost_enable_store(attrs, enabled ? "y" : "n", 1) == 1);
+		sugov_tunables_save(&policy, &tunables);
+		assert(cached_tunables[1] == cached_tunables[0]);
+		tunables.iowait_boost_enable = !enabled;
+		sugov_tunables_restore(&policy);
+		assert(tunables.iowait_boost_enable == enabled);
+	}
+	free(cached_tunables[0]);
+	cached_tunables[0] = cached_tunables[1] = NULL;
+	update(hook, 1006, SCHED_CPUFREQ_UCLAMP | SCHED_CPUFREQ_IOWAIT);
+	assert(sg.next_freq == 1250 && sugov_cpu[0].iowait_boost == 1000);
+}
+
 int main(void)
 {
-	(void)cached_tunables;
 	test_callbacks(false);
 	test_callbacks(true);
-	puts("PASS schedutil single/shared, rate/cache, WALT, clamps, fast switch and worker states");
+	test_iowait(false);
+	test_iowait(true);
+	puts("PASS schedutil single/shared, IOWAIT toggle/reset/cache, rate/cache, WALT, clamps, fast switch and worker states");
 }

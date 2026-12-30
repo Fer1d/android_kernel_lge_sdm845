@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 """Run with python3 -I run_tests.py --out /path/outside/kernel; requires cc and ASan/UBSan."""
+from hashlib import sha256
 from pathlib import Path
 import re
 import resource
@@ -110,7 +111,16 @@ print('PASS notification flags, clocks, missing hook, WALT runtime/sysctl matrix
 # Keep the real structures, clamp helper, single/shared callbacks and worker.
 code = (here / 'host.h').read_text() + flags + hook + function(sched, 'uclamp_rq_util_with')
 code += gov[gov.index('struct sugov_tunables {'):gov.index('static struct sugov_tunables *global_tunables;')]
-code += function(gov, 'sugov_kthread_create') + (here / 'test.c').read_text()
+parser = (root / 'lib/kstrtox.c').read_text()
+code += parser[parser.index('int kstrtobool('):parser.index('EXPORT_SYMBOL(kstrtobool);')]
+for name in ('to_sugov_tunables', 'iowait_boost_enable_show', 'iowait_boost_enable_store',
+             'sugov_tunables_save', 'sugov_tunables_restore', 'sugov_kthread_create'):
+    code += function(gov, name)
+init = function(gov, 'sugov_init')
+assert init.index('tunables->iowait_boost_enable') < init.index('sugov_tunables_restore(policy);')
+code += 'static void init_defaults(struct sugov_tunables *tunables)\n{\n'
+code += init[init.index('\ttunables->hispeed_load'):init.index('\tif (cpumask_test_cpu')]
+code += '}\n' + (here / 'test.c').read_text()
 exercise('schedutil', code, [
     ('dropped-return', 'next_freq = cpufreq_driver_fast_switch(',
      'cpufreq_driver_fast_switch(', 'policy.cur == 937'),
@@ -119,17 +129,59 @@ exercise('schedutil', code, [
     ('wrong-worker-mask', 'kthread_bind_mask(thread, policy->related_cpus);',
      'kthread_bind_mask(thread, policy->cpus);', 'bound == &related'),
     ('lost-force', 'if (!force && sugov_up_down_rate_limit(',
-     'if ((force || !force) && sugov_up_down_rate_limit(', 'sg.next_freq == 1250')])
+     'if ((force || !force) && sugov_up_down_rate_limit(', 'sg.next_freq == 1250'),
+    ('disabled-default', 'tunables->iowait_boost_enable = true;',
+     'tunables->iowait_boost_enable = false;', 'iowait_boost_enable_show(attrs, buf)'),
+    ('ignored-disable', 'if (!READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_enable))',
+     'if (false)', '!sugov_cpu[0].iowait_boost && sg.next_freq == 312'),
+    ('residual-applied', 'if (!boost_util ||\n\t    !READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_enable))',
+     'if (!boost_util)', 'sg.next_freq == 312'),
+    ('missed-sibling', 'per_cpu(sugov_cpu, cpu).iowait_boost = 0;',
+     'per_cpu(sugov_cpu, 0).iowait_boost = 0;', '!sugov_cpu[1].iowait_boost'),
+    ('repeated-enable-resets', 'if (enable)\n\t\treturn count;', 'if (false) return count;',
+     'tunables.iowait_boost_enable && sugov_cpu[0].iowait_boost == 2000'),
+    ('lost-restore', 'tunables->iowait_boost_enable = cached->iowait_boost_enable;',
+     '', 'tunables.iowait_boost_enable == enabled')])
 
 # Retain the original historical comparison when the base object is available.
 # math64.h declares do_div, used by schedutil's own cycle accounting.
 base = '97c1beea4278468ddea9f967019211c4330c6f03'
 if subprocess.run(['git', '-C', root, 'cat-file', '-e', base], capture_output=True).returncode == 0:
-    for path in ('kernel/sched/cpufreq_schedutil.c', 'drivers/cpufreq/Kconfig'):
-        original = subprocess.check_output(['git', '-C', root, 'show', base + ':' + path], text=True)
-        current = (root / path).read_text().replace('#include <linux/math64.h>\n', '', 1)
-        assert current.rstrip() == original.rstrip(), path
-    print('PASS historical schedutil body and CPUFreq choices unchanged', flush=True)
+    path = 'kernel/sched/cpufreq_schedutil.c'
+    original = subprocess.check_output(['git', '-C', root, 'show', base + ':' + path])
+    expected = original.decode().splitlines(keepends=True)
+    # Only these edits at these exact base offsets are permitted. Pin the
+    # complete added sysfs block rather than deleting arbitrary functions.
+    attrs = gov[gov.index('static ssize_t iowait_boost_enable_show'):
+                gov.index('static struct governor_attr up_rate_limit_us')]
+    assert sha256(attrs.encode()).hexdigest() == '0048913e3120f0ec2d7336a2d344624c738f798ae36c7d06ed9e79e7af46cc1d'
+    guard = '!READ_ONCE(sg_cpu->sg_policy->tunables->iowait_boost_enable)'
+    expected[44] = '\traw_spinlock_t update_lock;  /* Serializes updates and IOWAIT reset */\n'
+    expected[287] = f'\tif (!boost_util ||\n\t    {guard})\n'
+    expected[412] = '\t\tgoto unlock;\n'
+    expected[416] = ''
+    additions = {
+        14: '#include <linux/math64.h>\n',
+        36: '\tbool iowait_boost_enable;\n',
+        270: f'\tif ({guard})\n\t\treturn;\n\n',
+        408: '\traw_spin_lock(&sg_policy->update_lock);\n',
+        462: 'unlock:\n',
+        788: attrs,
+        793: 'static struct governor_attr iowait_boost_enable = __ATTR_RW(iowait_boost_enable);\n',
+        800: '\t&iowait_boost_enable.attr,\n',
+        920: '\tcached->iowait_boost_enable = READ_ONCE(tunables->iowait_boost_enable);\n',
+        942: '\ttunables->iowait_boost_enable = cached->iowait_boost_enable;\n',
+        992: '\ttunables->iowait_boost_enable = true;\n',
+        1071: '\tunsigned long flags;\n',
+        1084: '\traw_spin_lock_irqsave(&sg_policy->update_lock, flags);\n',
+        1093: '\traw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);\n',
+    }
+    for offset in sorted(additions, reverse=True):
+        expected.insert(offset, additions[offset])
+    assert (root / path).read_bytes() == ''.join(expected).encode(), path
+    path = 'drivers/cpufreq/Kconfig'
+    assert (root / path).read_bytes() == subprocess.check_output(['git', '-C', root, 'show', base + ':' + path]), path
+    print('PASS historical schedutil with exact math64/IOWAIT delta and unchanged CPUFreq choices', flush=True)
 else:
     print('SKIP historical comparison: base object unavailable', flush=True)
 subprocess.run([sys.executable, '-I', here / 'default_tests.py', '--src', root, '--out', out], check=True)
