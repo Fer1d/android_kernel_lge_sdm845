@@ -456,6 +456,7 @@ static int g_avc_volume = 0;
 static int g_volume = 0;
 static int g_left_volume = 0;
 static int g_right_volume = 0;
+#define ES9218_FILTER_MAX 11
 static int g_sabre_cf_num = 8; // default = 8
 static int g_dop_flag = 0;
 
@@ -1452,123 +1453,111 @@ static int es9218p_sabre_amp_stop(struct i2c_client *client, int headset)
 }
 
 
-/*
- *  Program stage1 and stage2 filter coefficients
- */
-static int es9218_sabre_cfg_custom_filter(struct sabre_custom_filter *sabre_filter)
+static int es9218_write_filter_stage(struct i2c_client *client, u8 start,
+        const int *coeff, unsigned int count)
 {
-    int rc, i, *coeff;
-    int count_stage1;
-    u8  rv, reg;
+    unsigned int i;
+    int rc;
 
-    reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-    pr_info("%s(): g_sabre_cf_num = %d, ES9218P_REG_07:%x \n", __func__, g_sabre_cf_num, reg);
-    reg &= ~0xE0;
+    for (i = 0; i < count; i++) {
+        u32 value = coeff[i];
+        u8 data[] = { start + i, value, value >> 8, value >> 16 };
 
-    if (g_sabre_cf_num > 3) {
-        if(es9218_rate == 384000)
-           rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, 0x01);
-        else
-           rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, 0x00);
-
-        switch (g_sabre_cf_num) {
-            case 4:
-            // 3b000: linear phase fast roll-off filter
-                rv = reg|0x00;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 5:
-            // 3b001: linear phase slow roll-off filter
-                rv = reg|0x20;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 6:
-            // 3b010: minimum phase fast roll-off filter #1
-                rv = reg|0x40;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 7:
-            // 3b011: minimum phase slow roll-off filter
-                rv = reg|0x60;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 8:
-            /* 3b100: apodizing fast roll-off filter type 1 (default)
-               change into Minimum Phase Fast roll-off for response of sample rate except mqa*/
-                rv = reg|0x40;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 9:
-            /* 3b101: apodizing fast roll-off filter type 2
-               change into Minimum Phase Fast roll-off for response of sample rate */
-                rv = reg|0x40;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 10:
-            // 3b110: hybrid fast roll-off filter
-                rv = reg|0xC0;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            case 11:
-            // 3b111: brick wall filter
-                rv = reg|0xE0;
-                rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-                break;
-            default:
-                pr_info("%s(): default = %d \n", __func__, g_sabre_cf_num);
-                break;
-        }
-        return rc;
-    }
-    count_stage1 = sizeof(sabre_filter->stage1_coeff)/sizeof(sabre_filter->stage1_coeff[0]);
-
-    pr_info("%s: count_stage1 : %d",__func__,count_stage1);
-
-    rv = (sabre_filter->symmetry << 2) | 0x02;        // set the write enable bit
-    rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, rv);
-    if (rc < 0) {
-        pr_err("%s: rc = %d return ",__func__, rc);
-        return rc;
-    }
-
-    rv = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_40 - 1);
-    coeff = sabre_filter->stage1_coeff;
-    for (i = 0; i < count_stage1 ; i++) { // Program Stage 1 filter coefficients
-        u8 value[4];
-        value[0] =  i;
-        value[1] = (*coeff & 0xff);
-        value[2] = ((*coeff>>8) & 0xff);
-        value[3] = ((*coeff>>16) & 0xff);
-        i2c_smbus_write_block_data(g_es9218_priv->i2c_client, ES9218P_REG_40 - 1, 4, value);
-        coeff++;
-    }
-    coeff = sabre_filter->stage2_coeff;
-    for (i = 0; i < 16; i++) { // Program Stage 2 filter coefficients
-        u8 value[4];
-        value[0] =  128 + i;
-        value[1] = (*coeff & 0xff);
-        value[2] = ((*coeff>>8) & 0xff);
-        value[3] = ((*coeff>>16) & 0xff);
-        i2c_smbus_write_block_data(g_es9218_priv->i2c_client, ES9218P_REG_40 - 1, 4, value);
-        coeff++;
-    }
-    es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_40 - 1, rv);
-
-    rv = (sabre_filter->shape << 5); // select the custom filter roll-off shape
-    rv |= 0x80;
-    rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, rv);
-    if (rc < 0) {
-        pr_err("%s: rc = %d return ",__func__, rc);
-        return rc;
-    }
-    rv = (sabre_filter->symmetry << 2); // disable the write enable bit
-    rv |= 0x1; // Use the custom oversampling filter.
-    rc = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, rv);
-    if (rc < 0) {
-        pr_err("%s: rc = %d return ",__func__, rc);
-        return rc;
+        rc = i2c_smbus_write_block_data(client, ES9218P_REG_39,
+                                         sizeof(data), data);
+        if (rc < 0)
+            return rc;
     }
     return 0;
+}
+
+static int es9218_program_custom_filter(struct i2c_client *client,
+        const struct sabre_custom_filter *filter, u8 reg07)
+{
+    u8 symmetry = filter->symmetry << 2;
+    int addr, rc, restore;
+
+    rc = es9218_write_reg(client, ES9218P_REG_44, symmetry | BIT(1));
+    if (rc < 0)
+        goto disable_write;
+
+    addr = es9218_read_reg(client, ES9218P_REG_39);
+    if (addr < 0) {
+        rc = addr;
+        goto disable_write;
+    }
+
+    rc = es9218_write_filter_stage(client, 0, filter->stage1_coeff,
+                                   ARRAY_SIZE(filter->stage1_coeff));
+    if (!rc)
+        rc = es9218_write_filter_stage(client, 128, filter->stage2_coeff,
+                                       ARRAY_SIZE(filter->stage2_coeff));
+
+    restore = es9218_write_reg(client, ES9218P_REG_39, addr);
+    if (!rc)
+        rc = restore;
+    if (rc < 0)
+        goto disable_write;
+
+    rc = es9218_write_reg(client, ES9218P_REG_07, reg07);
+    if (rc < 0)
+        goto disable_write;
+    rc = es9218_write_reg(client, ES9218P_REG_44, symmetry | BIT(0));
+    if (!rc)
+        return 0;
+
+disable_write:
+    /* Leave FIR programming mode without selecting a partial coefficient set. */
+    es9218_write_reg(client, ES9218P_REG_44, symmetry);
+    return rc;
+}
+
+static int es9218_sabre_cfg_custom_filter(unsigned int filter, bool mute)
+{
+    /* LG maps presets 8 and 9 to minimum phase fast roll-off as well. */
+    static const u8 preset[] = { 0x00, 0x20, 0x40, 0x60, 0x40, 0x40, 0xc0, 0xe0 };
+    struct i2c_client *client = g_es9218_priv->i2c_client;
+    const struct sabre_custom_filter *custom = NULL;
+    int original, rc, restore;
+    u8 reg07;
+
+    if (filter > ES9218_FILTER_MAX)
+        return -EINVAL;
+    original = es9218_read_reg(client, ES9218P_REG_07);
+    if (original < 0)
+        return original;
+
+    reg07 = original & ~0xe0;
+    if (filter < ARRAY_SIZE(es9218_sabre_custom_ft)) {
+        custom = &es9218_sabre_custom_ft[filter];
+        reg07 |= 0x80 | (custom->shape << 5);
+    } else {
+        reg07 |= preset[filter - ARRAY_SIZE(es9218_sabre_custom_ft)];
+    }
+
+    if (mute) {
+        rc = es9218_write_reg(client, ES9218P_REG_07, original | BIT(0));
+        if (rc < 0)
+            return rc;
+        mdelay(2);
+    }
+
+    if (custom) {
+        rc = es9218_program_custom_filter(client, custom, reg07 | mute);
+    } else {
+        rc = es9218_write_reg(client, ES9218P_REG_44, es9218_rate == 384000);
+        if (!rc)
+            rc = es9218_write_reg(client, ES9218P_REG_07, reg07 | mute);
+    }
+
+    if (mute) {
+        /* Restore the caller's mute bit even if programming failed. */
+        restore = es9218_write_reg(client, ES9218P_REG_07, rc ? original : reg07);
+        mdelay(2);
+        if (!rc)
+            rc = restore;
+    }
+    return rc;
 }
 
 //Version 1.2 - December 15, 2016
@@ -2318,7 +2307,7 @@ static int es9218p_sabre_bypass2hifi(void)
     if (ES9218P_JUDY_CHECKS && ret < 0)
         goto fail;
 #if 0 /* CONFIG_SND_SOC_LGE_ESS_DIGITAL_FILTER*/
-    es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
+    es9218_sabre_cfg_custom_filter(g_sabre_cf_num, false);
 #endif
     ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_15, g_left_volume);     // set left channel digital volume level
     if (ES9218P_JUDY_CHECKS && ret < 0)
@@ -2557,50 +2546,41 @@ static int es9218p_set_volume_rate(unsigned int sample_rate, unsigned int ess_mo
     return ret;
 
 }
-static int es9218p_set_sample_rate(unsigned int bit_width, unsigned int sample_rate, unsigned int ess_mode)
+static int es9218p_set_sample_rate(unsigned int sample_rate)
 {
-	int ret = -1;
-	u8 reg = 0;
+    struct i2c_client *client = g_es9218_priv->i2c_client;
+    int reg, ret;
 
-	if( ess_mode == ESS_MODE_PCM ) {
-		reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-		if( (g_sabre_cf_num == 4  || g_sabre_cf_num == 5) && (reg & 0x80 )){
-			pr_info("%s set custom filter when g_sabre_cf_num is %d\n", __func__, g_sabre_cf_num);
-			es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
-		}
-		switch (sample_rate) {
-			case 384000:
-				reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-				if(g_sabre_cf_num == 8 || g_sabre_cf_num == 9){
-					reg &= ~0xE0;
-					reg = reg|0x48;
-				} else {
-					reg = reg|0x8;
-				}
-				pr_info("%s register_07:%x, sample_rate:%d\n", __func__,reg, sample_rate);
-				ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-				reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_44);
-				reg = reg|0x01;
-				ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, reg);
-				break;
-			default :
-				reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-				if(g_sabre_cf_num == 8 || g_sabre_cf_num == 9){
-					reg &= ~0xE8;
-					reg = reg|0x40;
-				} else {
-					reg &= ~0x8;
-				}
-				ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-				pr_info("%s register_07:%x, sample_rate:%d\n", __func__, reg, sample_rate);
-				reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_44);
-				reg &= ~0x01;
-				ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_44, reg);
-				pr_info("%s register_44:%x\n", __func__, reg);
-				break;
-		}
-	}
-	return ret;
+    reg = es9218_read_reg(client, ES9218P_REG_07);
+    if (reg < 0)
+        return reg;
+    if ((g_sabre_cf_num == 4 || g_sabre_cf_num == 5) && (reg & BIT(7))) {
+        ret = es9218_sabre_cfg_custom_filter(g_sabre_cf_num, false);
+        if (ret < 0)
+            return ret;
+        reg = es9218_read_reg(client, ES9218P_REG_07);
+        if (reg < 0)
+            return reg;
+    }
+
+    if (g_sabre_cf_num == 8 || g_sabre_cf_num == 9)
+        reg = (reg & ~0xe0) | 0x40;
+    if (sample_rate == 384000)
+        reg |= BIT(3);
+    else
+        reg &= ~BIT(3);
+    ret = es9218_write_reg(client, ES9218P_REG_07, reg);
+    if (ret < 0)
+        return ret;
+
+    reg = es9218_read_reg(client, ES9218P_REG_44);
+    if (reg < 0)
+        return reg;
+    if (sample_rate == 384000)
+        reg |= BIT(0);
+    else
+        reg &= ~BIT(0);
+    return es9218_write_reg(client, ES9218P_REG_44, reg);
 }
 
 static int es9218p_set_bit_width(unsigned int bit_width, unsigned int ess_mode)
@@ -2695,8 +2675,24 @@ static int es9218p_initialize_registers(unsigned int ess_mode)
     return 0;
 }
 
+/* Called with power_lock held, including delayed Hi-Fi startup. */
+static int es9218p_configure_pcm(void)
+{
+    int ret;
+
+    ret = es9218p_set_bit_width(es9218_bps, ESS_MODE_PCM);
+    if (ret < 0)
+        return ret;
+    ret = es9218p_set_sample_rate(es9218_rate);
+    if (ret < 0)
+        return ret;
+    return es9218p_set_volume_rate(es9218_rate, ESS_MODE_PCM);
+}
+
 static void es9218_sabre_hifi_in_standby_work(struct work_struct *work)
 {
+    int ret;
+
     mutex_lock(&g_es9218_priv->power_lock);
     /* Cancellation under power_lock cannot wait on this same lock. */
     if (delayed_work_pending(&g_es9218_priv->hifi_in_standby_work) ||
@@ -2716,11 +2712,9 @@ static void es9218_sabre_hifi_in_standby_work(struct work_struct *work)
     }
 
     if( g_dop_flag == 0 ) { // PCM
-        // set bit width to ESS
-        es9218p_set_bit_width(es9218_bps, ESS_MODE_PCM);
-        es9218p_set_sample_rate(es9218_bps, es9218_rate, ESS_MODE_PCM);
-        // set volume rate to ESS
-        es9218p_set_volume_rate(es9218_rate, ESS_MODE_PCM);
+        ret = es9218p_configure_pcm();
+        if (ret < 0)
+            pr_err("%s: PCM setup failed: %d\n", __func__, ret);
     } else if (g_dop_flag > 0){ // DoP
         // set bit width to ESS
         es9218p_set_bit_width(g_dop_flag, ESS_MODE_DoP);
@@ -2994,11 +2988,15 @@ static int lge_ess_digital_filter_setting_get(struct snd_kcontrol *kcontrol,
 static int lge_ess_digital_filter_setting_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int ret = 0;
+    long filter = ucontrol->value.integer.value[0];
 
-    g_sabre_cf_num = (int)ucontrol->value.integer.value[0];
-    pr_info("%s():filter num= %d\n", __func__, g_sabre_cf_num);
-    return ret;
+    if (filter < 0 || filter > ES9218_FILTER_MAX)
+        return -EINVAL;
+
+    mutex_lock(&g_es9218_priv->power_lock);
+    g_sabre_cf_num = filter;
+    mutex_unlock(&g_es9218_priv->power_lock);
+    return 0;
 }
 
 
@@ -3261,31 +3259,23 @@ static int es9218_filter_enum_get(struct snd_kcontrol *kcontrol,
 static int es9218_filter_enum_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    int ret = 0;
-    u8 reg;
+    long new_filter = ucontrol->value.integer.value[0];
+    int ret;
 
+    if (new_filter < 0 || new_filter > ES9218_FILTER_MAX)
+        return -EINVAL;
+
+    mutex_lock(&g_es9218_priv->power_lock);
 #ifdef CONFIG_SND_SOC_LGE_ESS_DIGITAL_FILTER
-    int new_filter = 0;
-
-    new_filter = (int)ucontrol->value.integer.value[0];
-    pr_info("%s(): g_sabre_cf_num %d, new filter num = %d \n", __func__, g_sabre_cf_num, new_filter);
-
     if (es9218_power_state < ESS_PS_HIFI) {
-        pr_info("%s() : invalid state = %s\n", __func__, power_state[es9218_power_state]);
+        mutex_unlock(&g_es9218_priv->power_lock);
         return 0;
     }
 #endif
-    g_sabre_cf_num = (int)ucontrol->value.integer.value[0];
-    pr_debug("%s():filter num= %d\n", __func__, g_sabre_cf_num);
-    reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-    reg = reg|0x01;
-    es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-    mdelay(2);
-    es9218_sabre_cfg_custom_filter(&es9218_sabre_custom_ft[g_sabre_cf_num]);
-    reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-    reg &= ~0x01;
-    es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-    mdelay(2);
+    ret = es9218_sabre_cfg_custom_filter(new_filter, true);
+    if (!ret)
+        g_sabre_cf_num = new_filter;
+    mutex_unlock(&g_es9218_priv->power_lock);
     return ret;
 }
 
@@ -3787,7 +3777,7 @@ static struct snd_kcontrol_new es9218_digital_ext_snd_controls[] = {
     SOC_SINGLE_EXT("Es9018 Master Volume", SND_SOC_NOPM, 0, 100, 0,
                     es9218_master_volume_get,
                     es9218_master_volume_put),
-    SOC_SINGLE_EXT("HIFI Custom Filter", SND_SOC_NOPM, 0, 12, 0, //current 0~3 custom filter num 4~11 built-in filter
+    SOC_SINGLE_EXT("HIFI Custom Filter", SND_SOC_NOPM, 0, ES9218_FILTER_MAX, 0,
                     es9218_filter_enum_get,
                     es9218_filter_enum_put),
     //SOC_SINGLE_EXT("HIFI THD Value", SND_SOC_NOPM, 0, 0xFFFFFF, 0, //current 0~3 filter num
@@ -3797,7 +3787,7 @@ static struct snd_kcontrol_new es9218_digital_ext_snd_controls[] = {
     SOC_SINGLE_EXT("LGE ESS FADE INOUT", SND_SOC_NOPM, 0, 12, 0,
                     lge_ess_fade_inout_get,
                     lge_ess_fade_inout_put),
-    SOC_SINGLE_EXT("LGE ESS DIGITAL FILTER SETTING", SND_SOC_NOPM, 0, 12, 0,
+    SOC_SINGLE_EXT("LGE ESS DIGITAL FILTER SETTING", SND_SOC_NOPM, 0, ES9218_FILTER_MAX, 0,
                     lge_ess_digital_filter_setting_get,
                     lge_ess_digital_filter_setting_put),
 #endif
@@ -4086,71 +4076,52 @@ static int es9218_pcm_hw_params(struct snd_pcm_substream *substream,
         struct snd_pcm_hw_params *params,
         struct snd_soc_dai *codec_dai)
 {
-    //struct snd_soc_codec    *codec = codec_dai->codec;
-    //struct es9218_priv      *priv  = codec->control_data;
-    int ret = -1;
-    es9218_bps  = params_width(params);
+    int ret;
+
+    mutex_lock(&g_es9218_priv->power_lock);
+    es9218_bps = params_width(params);
     es9218_rate = params_rate(params);
 
-    pr_info("%s(): entry , bps : %d , rate : %d\n", __func__, es9218_bps, es9218_rate);
-
-    if (g_dop_flag == 0) { //  PCM
-        pr_info("%s(): PCM Format Running \n", __func__);
-        // set bit width to ESS
-        ret = es9218p_set_bit_width(es9218_bps, ESS_MODE_PCM);
-        ret = es9218p_set_sample_rate(es9218_bps, es9218_rate, ESS_MODE_PCM);
-        // set volume rate to ESS
-        ret = es9218p_set_volume_rate(es9218_rate, ESS_MODE_PCM);
-
+    if (g_dop_flag == 0) {
+        ret = es9218p_configure_pcm();
 #ifdef ENABLE_DOP_AUTO_MUTE
-        es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_04, 0x00);
-        es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_02, 0x34);
-#endif /* ENABLE_DOP_AUTO_MUTE */
-    } else if (g_dop_flag > 0) { // DoP
-        pr_info("%s(): DOP Format Running \n", __func__);
-
-        // set bit width to ESS
+        if (!ret)
+            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_04, 0x00);
+        if (!ret)
+            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_02, 0x34);
+#endif
+    } else if (g_dop_flag > 0) {
         ret = es9218p_set_bit_width(g_dop_flag, ESS_MODE_DoP);
+    } else {
+        ret = -EINVAL;
     }
 
-    // changing a mode is done here, so reset mode_changed
-	mode_changed = 0;
-
-	pr_info("%s(): exit, ret=%d\n", __func__, ret);
-
+    if (!ret)
+        mode_changed = 0;
+    mutex_unlock(&g_es9218_priv->power_lock);
     return ret;
 }
 
 static int es9218_mute(struct snd_soc_dai *dai, int mute)
 {
-    //struct snd_soc_codec *codec = dai->codec;
-    //struct es9218_priv *priv = codec->control_data;
-    u8 reg;
+    int ret = 0;
 #ifdef ENABLE_DOP_SOFT_MUTE
-    pr_info("%s(): entry, mute_state = %d , power_state = %s\n", __func__, mute ,power_state[es9218_power_state]);
+    struct i2c_client *client = g_es9218_priv->i2c_client;
 
-    if (es9218_power_state < ESS_PS_HIFI) {
-        pr_info("%s() : return = %s\n", __func__, power_state[es9218_power_state]);
-        return 0;
+    mutex_lock(&g_es9218_priv->power_lock);
+    if (es9218_power_state >= ESS_PS_HIFI) {
+        if (!mute && g_dop_flag)
+            mdelay(10);
+        ret = es9218_read_reg(client, ES9218P_REG_07);
+        if (ret >= 0) {
+            ret = es9218_write_reg(client, ES9218P_REG_07,
+                                    mute ? ret | BIT(0) : ret & ~BIT(0));
+            mdelay(5);
+        }
     }
-
-	if(mute){
-		reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-		reg = reg|0x01;
-		es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-	} else {
-		if(g_dop_flag){
-			pr_info("%s(): dop add delay\n", __func__);
-			mdelay(10);
-		}
-		reg = es9218_read_reg(g_es9218_priv->i2c_client, ES9218P_REG_07);
-		reg &= ~0x01;
-		es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_07, reg);
-	}
-	mdelay(5);
-#endif /* ENABLE_DOP_SOFT_MUTE */
-    return 0;
-
+    mutex_unlock(&g_es9218_priv->power_lock);
+#endif
+    return ret;
 }
 
 static int es9218_set_dai_sysclk(struct snd_soc_dai *codec_dai,
