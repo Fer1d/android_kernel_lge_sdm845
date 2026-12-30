@@ -1789,6 +1789,8 @@ struct subsys_device *subsys_register(struct subsys_desc *desc)
 	subsys->dev.parent = desc->dev;
 	subsys->dev.bus = &subsys_bus_type;
 	subsys->dev.release = subsys_device_release;
+	/* OFFLINING is a transition, not the initial state of a new subsystem. */
+	subsys->track.state = SUBSYS_OFFLINE;
 	subsys->notif_state = -1;
 	subsys->desc->sysmon_pid = -1;
 	strlcpy(subsys->desc->fw_name, desc->name,
