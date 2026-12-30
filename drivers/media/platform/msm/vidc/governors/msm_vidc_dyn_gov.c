@@ -899,17 +899,22 @@ static int __get_target_freq(struct devfreq *dev, unsigned long *freq)
 	unsigned long ab_kbps = 0, c = 0;
 	struct devfreq_dev_status stats = {0};
 	struct msm_vidc_gov_data *vidc_data = NULL;
-	struct governor *gov = NULL;
+	struct governor *gov;
+	int rc;
 
-	if (!dev || !freq)
+	if (!dev || !freq || !dev->governor || !dev->profile ||
+	    !dev->profile->get_dev_status)
 		return -EINVAL;
 
 	gov = container_of(dev->governor,
 			struct governor, devfreq_gov);
-	dev->profile->get_dev_status(dev->dev.parent, &stats);
-	vidc_data = (struct msm_vidc_gov_data *)stats.private_data;
-
-	if (!vidc_data || !vidc_data->data_count)
+	rc = dev->profile->get_dev_status(dev->dev.parent, &stats);
+	if (rc)
+		return rc;
+	vidc_data = stats.private_data;
+	if (!vidc_data || (vidc_data->data_count && !vidc_data->data))
+		return -EINVAL;
+	if (!vidc_data->data_count)
 		goto exit;
 
 	for (c = 0; c < vidc_data->data_count; ++c) {
@@ -949,11 +954,13 @@ static int __event_handler(struct devfreq *devfreq, unsigned int event,
 	return rc;
 }
 
+/* Only Venus bus profiles supply msm_vidc_gov_data in private_data. */
 static struct governor governors[] = {
 	{
 		.mode = GOVERNOR_DDR,
 		.devfreq_gov = {
 			.name = "msm-vidc-ddr",
+			.immutable = 1,
 			.get_target_freq = __get_target_freq,
 			.event_handler = __event_handler,
 		},
@@ -962,6 +969,7 @@ static struct governor governors[] = {
 		.mode = GOVERNOR_LLCC,
 		.devfreq_gov = {
 			.name = "msm-vidc-llcc",
+			.immutable = 1,
 			.get_target_freq = __get_target_freq,
 			.event_handler = __event_handler,
 		},
