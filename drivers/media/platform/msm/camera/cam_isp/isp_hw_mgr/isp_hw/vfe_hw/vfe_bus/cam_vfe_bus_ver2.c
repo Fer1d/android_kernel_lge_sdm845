@@ -2853,6 +2853,7 @@ static int cam_vfe_bus_init_hw(void *hw_priv,
 {
 	struct cam_vfe_bus_ver2_priv    *bus_priv = hw_priv;
 	uint32_t                         top_irq_reg_mask[2] = {0};
+	int                              handle;
 
 	if (!bus_priv) {
 		CAM_ERR(CAM_ISP, "Invalid args");
@@ -2861,7 +2862,7 @@ static int cam_vfe_bus_init_hw(void *hw_priv,
 
 	top_irq_reg_mask[0] = (1 << 9);
 
-	bus_priv->irq_handle = cam_irq_controller_subscribe_irq(
+	handle = cam_irq_controller_subscribe_irq(
 		bus_priv->common_data.vfe_irq_controller,
 		CAM_IRQ_PRIORITY_2,
 		top_irq_reg_mask,
@@ -2871,24 +2872,33 @@ static int cam_vfe_bus_init_hw(void *hw_priv,
 		NULL,
 		NULL);
 
-	if (bus_priv->irq_handle <= 0) {
-		CAM_ERR(CAM_ISP, "Failed to subscribe BUS IRQ");
-		return -EFAULT;
+	if (handle <= 0) {
+		CAM_ERR(CAM_ISP, "Failed to subscribe BUS IRQ: %d", handle);
+		return handle < 0 ? handle : -EFAULT;
 	}
+	bus_priv->irq_handle = handle;
 
-	bus_priv->error_irq_handle = cam_irq_controller_subscribe_irq(
-		bus_priv->common_data.bus_irq_controller,
-		CAM_IRQ_PRIORITY_0,
-		bus_error_irq_mask,
-		bus_priv,
-		cam_vfe_bus_error_irq_top_half,
-		cam_vfe_bus_err_bottom_half,
-		bus_priv->tasklet_info,
-		&tasklet_bh_api);
-
-	if (bus_priv->irq_handle <= 0) {
-		CAM_ERR(CAM_ISP, "Failed to subscribe BUS IRQ");
-		return -EFAULT;
+	/* Probe initializes the bus before a stream supplies its tasklet. */
+	if (bus_priv->tasklet_info) {
+		handle = cam_irq_controller_subscribe_irq(
+			bus_priv->common_data.bus_irq_controller,
+			CAM_IRQ_PRIORITY_0,
+			bus_error_irq_mask,
+			bus_priv,
+			cam_vfe_bus_error_irq_top_half,
+			cam_vfe_bus_err_bottom_half,
+			bus_priv->tasklet_info,
+			&tasklet_bh_api);
+		if (handle <= 0) {
+			CAM_ERR(CAM_ISP, "Failed to subscribe BUS error IRQ: %d",
+				handle);
+			cam_irq_controller_unsubscribe_irq(
+				bus_priv->common_data.vfe_irq_controller,
+				bus_priv->irq_handle);
+			bus_priv->irq_handle = 0;
+			return handle < 0 ? handle : -EFAULT;
+		}
+		bus_priv->error_irq_handle = handle;
 	}
 
 	/*Set Debug Registers*/
