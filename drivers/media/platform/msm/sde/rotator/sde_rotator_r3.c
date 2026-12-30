@@ -2339,7 +2339,7 @@ static void sde_hw_rotator_destroy(struct sde_rot_mgr *mgr)
 	if (rot->irq_num >= 0)
 		devm_free_irq(&mgr->pdev->dev, rot->irq_num, mdata);
 
-	if (rot->mode == ROT_REGDMA_ON)
+	if (rot->mode == ROT_REGDMA_ON && rot->swts_buf.mapped)
 		sde_hw_rotator_swtc_destroy(rot);
 
 	devm_kfree(&mgr->pdev->dev, mgr->hw_data);
@@ -2385,8 +2385,14 @@ static struct sde_rot_hw_resource *sde_hw_rotator_alloc_ext(
 	else {
 		resinfo->hw.max_active = SDE_HW_ROT_REGDMA_TOTAL_CTX - 1;
 
-		if (resinfo->rot->iclient == NULL)
-			sde_hw_rotator_swts_create(resinfo->rot);
+		if (!resinfo->rot->swts_buf.mapped) {
+			int rc = sde_hw_rotator_swts_create(resinfo->rot);
+
+			if (rc) {
+				devm_kfree(&mgr->pdev->dev, resinfo);
+				return ERR_PTR(rc);
+			}
+		}
 	}
 
 	if (resinfo->rot->irq_num >= 0)
