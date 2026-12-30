@@ -651,35 +651,59 @@ static inline struct sugov_tunables *to_sugov_tunables(struct gov_attr_set *attr
 	return container_of(attr_set, struct sugov_tunables, attr_set);
 }
 
-static DEFINE_MUTEX(min_rate_lock);
+/* Serialize rate pairs with show, policy start and tunables caching. */
+static DEFINE_MUTEX(rate_limit_lock);
 
-static void update_min_rate_limit_ns(struct sugov_policy *sg_policy)
+static void sugov_update_rate_limits(struct sugov_policy *sg_policy)
 {
-	mutex_lock(&min_rate_lock);
+	struct sugov_tunables *tunables = sg_policy->tunables;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&sg_policy->update_lock, flags);
+	sg_policy->up_rate_delay_ns =
+		(s64)tunables->up_rate_limit_us * NSEC_PER_USEC;
+	sg_policy->down_rate_delay_ns =
+		(s64)tunables->down_rate_limit_us * NSEC_PER_USEC;
 	sg_policy->min_rate_limit_ns = min(sg_policy->up_rate_delay_ns,
 					   sg_policy->down_rate_delay_ns);
-	mutex_unlock(&min_rate_lock);
+	raw_spin_unlock_irqrestore(&sg_policy->update_lock, flags);
+}
+
+/* governor_store already serializes stores and pins the policy list. */
+static void sugov_set_rate_limits(struct sugov_tunables *tunables,
+				  unsigned int up, unsigned int down)
+{
+	struct gov_attr_set *attr_set = &tunables->attr_set;
+	struct sugov_policy *sg_policy;
+
+	mutex_lock(&rate_limit_lock);
+	WRITE_ONCE(tunables->up_rate_limit_us, up);
+	WRITE_ONCE(tunables->down_rate_limit_us, down);
+	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook)
+		sugov_update_rate_limits(sg_policy);
+	mutex_unlock(&rate_limit_lock);
 }
 
 static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
- 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
- 
-	return sprintf(buf, "%u\n", tunables->up_rate_limit_us);
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(tunables->up_rate_limit_us));
 }
 
 static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
 
-	return sprintf(buf, "%u\n", tunables->down_rate_limit_us);
+	return scnprintf(buf, PAGE_SIZE, "%u\n",
+			 READ_ONCE(tunables->down_rate_limit_us));
 }
 
 static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 				      const char *buf, size_t count)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	struct sugov_policy *sg_policy;
 	unsigned int rate_limit_us;
 
 	/* Apply init protection, else values will get overwritten */
@@ -689,12 +713,8 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->up_rate_limit_us = rate_limit_us;
-
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
-		sg_policy->up_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
-		update_min_rate_limit_ns(sg_policy);
-	}
+	sugov_set_rate_limits(tunables, rate_limit_us,
+			      tunables->down_rate_limit_us);
 
 	return count;
 }
@@ -703,7 +723,6 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 					const char *buf, size_t count)
 {
 	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
-	struct sugov_policy *sg_policy;
 	unsigned int rate_limit_us;
 
 	/* Apply init protection, else values will get overwritten */
@@ -713,15 +732,39 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->down_rate_limit_us = rate_limit_us;
-
-	list_for_each_entry(sg_policy, &attr_set->policy_list, tunables_hook) {
-		sg_policy->down_rate_delay_ns = rate_limit_us * NSEC_PER_USEC;
-		update_min_rate_limit_ns(sg_policy);
-	}
+	sugov_set_rate_limits(tunables, tunables->up_rate_limit_us,
+			      rate_limit_us);
 
 	return count;
 }
+
+#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT
+static ssize_t rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
+{
+	struct sugov_tunables *tunables = to_sugov_tunables(attr_set);
+	unsigned int rate;
+
+	mutex_lock(&rate_limit_lock);
+	rate = min(tunables->up_rate_limit_us, tunables->down_rate_limit_us);
+	mutex_unlock(&rate_limit_lock);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", rate);
+}
+
+static ssize_t rate_limit_us_store(struct gov_attr_set *attr_set,
+				   const char *buf, size_t count)
+{
+	unsigned int rate;
+
+	if (kstrtouint(buf, 10, &rate))
+		return -EINVAL;
+
+	sugov_set_rate_limits(to_sugov_tunables(attr_set), rate, rate);
+	return count;
+}
+
+static struct governor_attr rate_limit_us = __ATTR_RW(rate_limit_us);
+#endif
 
 static ssize_t hispeed_load_show(struct gov_attr_set *attr_set, char *buf)
 {
@@ -841,6 +884,9 @@ static struct governor_attr iowait_boost_enable = __ATTR_RW(iowait_boost_enable)
 static struct attribute *sugov_attributes[] = {
 	&up_rate_limit_us.attr,
 	&down_rate_limit_us.attr,
+#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT
+	&rate_limit_us.attr,
+#endif
 	&hispeed_load.attr,
 	&hispeed_freq.attr,
 	&pl.attr,
@@ -968,8 +1014,10 @@ static void sugov_tunables_save(struct cpufreq_policy *policy,
 	cached->iowait_boost_enable = READ_ONCE(tunables->iowait_boost_enable);
 	cached->hispeed_load = tunables->hispeed_load;
 	cached->hispeed_freq = tunables->hispeed_freq;
+	mutex_lock(&rate_limit_lock);
 	cached->up_rate_limit_us = tunables->up_rate_limit_us;
 	cached->down_rate_limit_us = tunables->down_rate_limit_us;
+	mutex_unlock(&rate_limit_lock);
 }
 
 static void sugov_clear_global_tunables(void)
@@ -1122,11 +1170,9 @@ static int sugov_start(struct cpufreq_policy *policy)
 	unsigned long flags;
 	unsigned int cpu;
 
-	sg_policy->up_rate_delay_ns =
-		sg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
-	sg_policy->down_rate_delay_ns =
-		sg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
-	update_min_rate_limit_ns(sg_policy);
+	mutex_lock(&rate_limit_lock);
+	sugov_update_rate_limits(sg_policy);
+	mutex_unlock(&rate_limit_lock);
 	sg_policy->last_freq_update_time = 0;
 	sg_policy->next_freq = UINT_MAX;
 	sg_policy->work_in_progress = false;

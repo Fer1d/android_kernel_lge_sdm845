@@ -112,14 +112,21 @@ print('PASS notification flags, clocks, missing hook, WALT runtime/sysctl matrix
 code = (here / 'host.h').read_text() + flags + hook + function(sched, 'uclamp_rq_util_with')
 code += gov[gov.index('struct sugov_tunables {'):gov.index('static struct sugov_tunables *global_tunables;')]
 parser = (root / 'lib/kstrtox.c').read_text()
+code += parser[parser.index('const char *_parse_integer_fixup_radix('):parser.index('EXPORT_SYMBOL(kstrtoull);')]
+code += parser[parser.index('int kstrtouint('):parser.index('EXPORT_SYMBOL(kstrtouint);')]
 code += parser[parser.index('int kstrtobool('):parser.index('EXPORT_SYMBOL(kstrtobool);')]
-for name in ('to_sugov_tunables', 'iowait_boost_enable_show', 'iowait_boost_enable_store',
-             'sugov_tunables_save', 'sugov_tunables_restore', 'sugov_kthread_create'):
+code += gov[gov.index('static inline struct sugov_tunables *to_sugov_tunables'):
+            gov.index('static void sugov_tunables_free')]
+for name in ('sugov_tunables_save', 'sugov_tunables_restore', 'sugov_kthread_create', 'sugov_start'):
     code += function(gov, name)
 init = function(gov, 'sugov_init')
 assert init.index('tunables->iowait_boost_enable') < init.index('sugov_tunables_restore(policy);')
-code += 'static void init_defaults(struct sugov_tunables *tunables)\n{\n'
-code += init[init.index('\ttunables->hispeed_load'):init.index('\tif (cpumask_test_cpu')]
+defconfig = (root / 'arch/arm64/configs/STB_EM_defconfig').read_text()
+for key, value in re.findall(r'^(CONFIG_SCHEDUTIL_\w+)=(\d+)$', defconfig, re.M):
+    code += f'#define {key} {value}\n'
+code += 'static void init_defaults(struct sugov_tunables *tunables, struct cpufreq_policy *policy)\n{\n'
+defaults = init.index('\ttunables->hispeed_load')
+code += init[defaults:init.index('\tpolicy->governor_data = sg_policy;', defaults)]
 code += '}\n' + (here / 'test.c').read_text()
 exercise('schedutil', code, [
     ('dropped-return', 'next_freq = cpufreq_driver_fast_switch(',
@@ -143,6 +150,22 @@ exercise('schedutil', code, [
     ('lost-restore', 'tunables->iowait_boost_enable = cached->iowait_boost_enable;',
      '', 'tunables.iowait_boost_enable == enabled')])
 
+exercise('schedutil-compat', '#define CONFIG_LGE_PERF_SCHEDUTIL_COMPAT 1\n' + code, [
+    ('rate-wrong-readback', 'rate = min(tunables->up_rate_limit_us,',
+     'rate = max(tunables->up_rate_limit_us,', 'attr->show(set, buf) == len'),
+    ('rate-booster-noop', 'if (kstrtouint(buf, 10, &rate))',
+     'if (task_is_booster(current)) return count;\n\tif (kstrtouint(buf, 10, &rate))',
+     'attr->show(set, buf) == len'),
+    ('rate-truncation', '(s64)tunables->up_rate_limit_us * NSEC_PER_USEC',
+     'tunables->up_rate_limit_us * NSEC_PER_USEC', 'sg->up_rate_delay_ns == 1000LL * up'),
+    ('rate-missed-policy', '\t\tsugov_update_rate_limits(sg_policy);',
+     '\t\t{ sugov_update_rate_limits(sg_policy); break; }', 'sg->up_rate_delay_ns == 1000LL * up'),
+    ('rate-stale-min', 'sg_policy->min_rate_limit_ns = min(',
+     'sg_policy->min_rate_limit_ns = max(', 'sg->min_rate_limit_ns == delay'),
+    ('rate-lost-restore', 'tunables->down_rate_limit_us = cached->down_rate_limit_us;',
+     '', 'attr->show(set, buf) == len')])
+print('PASS schedutil compat off/on, booster, parsing, dual-policy delays and cache rebuild', flush=True)
+
 # Retain the original historical comparison when the base object is available.
 # math64.h declares do_div, used by schedutil's own cycle accounting.
 base = '97c1beea4278468ddea9f967019211c4330c6f03'
@@ -160,7 +183,17 @@ if subprocess.run(['git', '-C', root, 'cat-file', '-e', base], capture_output=Tr
     expected[287] = f'\tif (!boost_util ||\n\t    {guard})\n'
     expected[412] = '\t\tgoto unlock;\n'
     expected[416] = ''
+    rates = gov[gov.index('/* Serialize rate pairs'):gov.index('static ssize_t hispeed_load_show')]
+    assert sha256(rates.encode()).hexdigest() == '1fa54804652297c92a75c4d14c817645407b36405805358ade2ef24007300886'
+    # Preserve original indices for all subsequent insertions.
+    expected[646:718] = [rates] + [''] * 71
+    expected[1073:1078] = ['\tmutex_lock(&rate_limit_lock);\n',
+                           '\tsugov_update_rate_limits(sg_policy);\n',
+                           '\tmutex_unlock(&rate_limit_lock);\n', '', '']
     additions = {
+        797: '#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT\n\t&rate_limit_us.attr,\n#endif\n',
+        922: '\tmutex_lock(&rate_limit_lock);\n',
+        924: '\tmutex_unlock(&rate_limit_lock);\n',
         14: '#include <linux/math64.h>\n',
         36: '\tbool iowait_boost_enable;\n',
         270: f'\tif ({guard})\n\t\treturn;\n\n',
@@ -181,7 +214,7 @@ if subprocess.run(['git', '-C', root, 'cat-file', '-e', base], capture_output=Tr
     assert (root / path).read_bytes() == ''.join(expected).encode(), path
     path = 'drivers/cpufreq/Kconfig'
     assert (root / path).read_bytes() == subprocess.check_output(['git', '-C', root, 'show', base + ':' + path]), path
-    print('PASS historical schedutil with exact math64/IOWAIT delta and unchanged CPUFreq choices', flush=True)
+    print('PASS historical schedutil with exact math64/IOWAIT/rate delta and unchanged CPUFreq choices', flush=True)
 else:
     print('SKIP historical comparison: base object unavailable', flush=True)
 subprocess.run([sys.executable, '-I', here / 'default_tests.py', '--src', root, '--out', out], check=True)

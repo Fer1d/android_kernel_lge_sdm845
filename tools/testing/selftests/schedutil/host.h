@@ -40,12 +40,31 @@ typedef int raw_spinlock_t;
 #define for_each_cpu(j, mask) for ((j) = 0; (unsigned)(j) < *(mask); ++(j))
 #define trace_sugov_util_update(...) ((void)0)
 #define TICK_NSEC 10000000
+#include <ctype.h>
+#define KSTRTOX_OVERFLOW (1U << 31)
+#define div_u64(n, d) ((n) / (d))
+/* Force 32-bit multiplication unless the governor explicitly widens it. */
+#define NSEC_PER_USEC 1000U
 #define NSEC_PER_SEC 1000000000
+#define cpu_perf_mask 1
+#define cpu_lp_mask 0
+#define cpumask_test_cpu(cpu, mask) ((cpu) == (mask))
+#define cpufreq_add_update_util_hook(cpu, hook, fn) ((hook)->func = (fn))
+#define policy_is_shared(p) (*(p)->cpus > 1)
+static bool booster;
+#define task_is_booster(p) booster
 #define sched_ravg_window 20000000
 #define sched_ktime_clock() 2000
 #define tick_nohz_get_idle_calls() 1
 struct list_head { struct list_head *next; };
 struct gov_attr_set { struct list_head policy_list; };
+struct attribute { const char *name; };
+struct governor_attr {
+	struct attribute attr;
+	ssize_t (*show)(struct gov_attr_set *, char *);
+	ssize_t (*store)(struct gov_attr_set *, const char *, size_t);
+};
+#define __ATTR_RW(n) { { #n }, n##_show, n##_store }
 #define list_for_each_entry(pos, head, member) \
 	for (struct list_head *node = (head)->next; \
 	     node != (head) && ((pos) = container_of(node, __typeof__(*(pos)), member)); \
@@ -103,13 +122,15 @@ static struct task_struct task;
 static struct irq_work *pending;
 static unsigned *bound, creates, wakes, stops;
 static int create_error, sched_error;
-#define raw_spin_lock(l) do { assert(!*(l)); *(l) = 1; } while (0)
-#define raw_spin_unlock(l) do { assert(*(l)); *(l) = 0; } while (0)
+static unsigned spin_depth;
+#define raw_spin_lock(l) do { assert(!*(l)); *(l) = 1; spin_depth++; } while (0)
+#define raw_spin_unlock(l) do { assert(*(l) && spin_depth); *(l) = 0; spin_depth--; } while (0)
 #define raw_spin_lock_irqsave(l, f) do { (f) = 0; raw_spin_lock(l); } while (0)
 #define raw_spin_unlock_irqrestore(l, f) do { (void)(f); raw_spin_unlock(l); } while (0)
 #define mutex_init(m) ((m)->held = false)
-#define mutex_lock(m) raw_spin_lock(&(m)->held)
-#define mutex_unlock(m) raw_spin_unlock(&(m)->held)
+#define DEFINE_MUTEX(m) struct mutex m
+#define mutex_lock(m) do { assert(!spin_depth && !(m)->held); (m)->held = true; } while (0)
+#define mutex_unlock(m) do { assert((m)->held); (m)->held = false; } while (0)
 #define MAX_USER_RT_PRIO 100
 #define SCHED_FIFO 1
 #define pr_err(...) ((void)0)

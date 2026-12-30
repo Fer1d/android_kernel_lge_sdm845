@@ -355,6 +355,17 @@ config LGE_PERF_STATS
 	  cpu_input_boost to compare counter changes across a workload.
 	  Disabling this option does not disable the requests themselves.
 
+config LGE_PERF_SCHEDUTIL_COMPAT
+	bool "Legacy LG schedutil rate_limit_us interface"
+	depends on MACH_LGE && ARCH_SDM845 && CPU_FREQ_GOV_SCHEDUTIL
+	default n
+	help
+	  Expose a single rate_limit_us attribute alongside the two schedutil
+	  rate limits. A write sets both directions; a read returns the
+	  shorter delay when the two differ. The stock post-boot script sets
+	  this value to zero, disabling both rate limits. Leave this off to
+	  preserve the separate up and down delays on stock firmware.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help

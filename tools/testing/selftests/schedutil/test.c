@@ -111,7 +111,7 @@ static void test_iowait(bool shared)
 	policy.governor_data = &sg;
 	attrs->policy_list.next = &sg.tunables_hook;
 	sg.tunables_hook.next = &attrs->policy_list;
-	init_defaults(&tunables);
+	init_defaults(&tunables, &policy);
 	assert(iowait_boost_enable_show(attrs, buf) == 2 && !strcmp(buf, "1\n"));
 	for (unsigned i = 0; i < related; i++) {
 		rqs[i] = (struct rq){ .load = 128, .cap = 1024, .clamp = { 0, 1024 } };
@@ -163,8 +163,104 @@ static void test_iowait(bool shared)
 	assert(sg.next_freq == 1250 && sugov_cpu[0].iowait_boost == 1000);
 }
 
+static void check_rate(struct governor_attr *attr, struct gov_attr_set *set, unsigned rate)
+{
+	char buf[PAGE_SIZE], want[32];
+	int len = sprintf(want, "%u\n", rate);
+
+	assert(attr->show(set, buf) == len && !strcmp(buf, want));
+}
+
+static void check_rates(struct sugov_tunables *t, unsigned up, unsigned down)
+{
+	struct sugov_policy *sg;
+	s64 delay = 1000LL * min(up, down);
+
+	check_rate(&up_rate_limit_us, &t->attr_set, up);
+	check_rate(&down_rate_limit_us, &t->attr_set, down);
+#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT
+	check_rate(&rate_limit_us, &t->attr_set, min(up, down));
+#endif
+	list_for_each_entry(sg, &t->attr_set.policy_list, tunables_hook) {
+		assert(sg->up_rate_delay_ns == 1000LL * up);
+		assert(sg->down_rate_delay_ns == 1000LL * down);
+		assert(sg->min_rate_limit_ns == delay);
+		assert(!sg->update_lock && !rate_limit_lock.held && !spin_depth);
+		assert(sugov_should_update_freq(sg, delay));
+		assert(!delay || !sugov_should_update_freq(sg, delay - 1));
+	}
+}
+
+static void test_rates(void)
+{
+	unsigned online = 1, related = 2, found = 0;
+	struct sugov_tunables t = { 0 };
+	struct gov_attr_set *set = &t.attr_set;
+	struct cpufreq_policy p = { .cpus = &online, .related_cpus = &related };
+	struct sugov_policy first = { .policy = &p, .tunables = &t };
+	struct sugov_policy second = { .tunables = &t };
+
+	for (unsigned i = 0; sugov_attributes[i]; i++)
+		found += !strcmp(sugov_attributes[i]->name, "rate_limit_us");
+	p.governor_data = &first;
+	set->policy_list.next = &first.tunables_hook;
+	first.tunables_hook.next = &set->policy_list;
+	init_defaults(&t, &p);
+	assert(!sugov_start(&p));
+	check_rates(&t, 1000, 2000);
+	first.tunables_hook.next = &second.tunables_hook;
+	second.tunables_hook.next = &set->policy_list;
+	assert(up_rate_limit_us_store(set, "3000", 4) == 4);
+	check_rates(&t, 3000, 2000);
+	booster = true;
+	assert(up_rate_limit_us_store(set, "42", 2) == 2);
+	assert(down_rate_limit_us_store(set, "42", 2) == 2);
+	check_rates(&t, 3000, 2000);
+#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT
+	assert(found == 1);
+	assert(rate_limit_us.store(set, "+010\n", 5) == 5);
+	check_rates(&t, 10, 10);
+	const char *bad[] = { "", "-1", "0x10", "1x", "4294967296", "18446744073709551616" };
+	for (unsigned i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+		assert(rate_limit_us.store(set, bad[i], strlen(bad[i])) == -EINVAL);
+		check_rates(&t, 10, 10);
+	}
+	assert(rate_limit_us.store(set, "0", 1) == 1);
+	check_rates(&t, 0, 0);
+	assert(rate_limit_us.store(set, "4294967295", 10) == 10);
+	check_rates(&t, UINT_MAX, UINT_MAX);
+#else
+	assert(!found);
+#endif
+	booster = false;
+	assert(down_rate_limit_us_store(set, "7", 1) == 1);
+#ifdef CONFIG_LGE_PERF_SCHEDUTIL_COMPAT
+	check_rates(&t, UINT_MAX, 7);
+#else
+	check_rates(&t, 3000, 7);
+	assert(up_rate_limit_us_store(set, "4294967295", 10) == 10);
+#endif
+	/* Recreate per-policy tunables on another related CPU. */
+	first.tunables_hook.next = &set->policy_list;
+	sugov_tunables_save(&p, &t);
+	p.cpu = 1;
+	struct sugov_tunables fresh = { 0 };
+	struct sugov_policy rebuilt = { .policy = &p, .tunables = &fresh };
+	p.governor_data = &rebuilt;
+	fresh.attr_set.policy_list.next = &rebuilt.tunables_hook;
+	rebuilt.tunables_hook.next = &fresh.attr_set.policy_list;
+	init_defaults(&fresh, &p);
+	assert(fresh.up_rate_limit_us == 1000 && fresh.down_rate_limit_us == 2000);
+	sugov_tunables_restore(&p);
+	assert(!sugov_start(&p));
+	check_rates(&fresh, UINT_MAX, 7);
+	free(cached_tunables[0]);
+	cached_tunables[0] = cached_tunables[1] = NULL;
+}
+
 int main(void)
 {
+	test_rates();
 	test_callbacks(false);
 	test_callbacks(true);
 	test_iowait(false);
