@@ -10,5 +10,7 @@
  * GNU General Public License for more details.
  */
 
+/* Limit the extra CHILLY vote to 0 through 10 degrees Celsius. */
+#define JUDY_CHILLY_DEGC_UPPERBOUND 100
 #include "../sdm845-judyln_common/sdm845-judyln_common-pm.dtsi"
 

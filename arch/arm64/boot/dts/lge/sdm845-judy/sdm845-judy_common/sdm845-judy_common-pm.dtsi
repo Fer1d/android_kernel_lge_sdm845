@@ -12,6 +12,10 @@
 #include <dt-bindings/msm/power-on.h>
 #include <dt-bindings/regulator/qcom,rpmh-regulator.h>
 
+#ifndef JUDY_CHILLY_DEGC_UPPERBOUND
+#define JUDY_CHILLY_DEGC_UPPERBOUND 200
+#endif
+
 &qupv3_se10_i2c {
 #include "../../../qcom/smb1355.dtsi"
 };
@@ -646,7 +650,7 @@
 		// parameters for battery protection at chilly status
 			lge,chilly-status-support;
 			lge,chilly-degc-lowerbound = <0>;
-			lge,chilly-degc-upperbound = <200>;
+			lge,chilly-degc-upperbound = <JUDY_CHILLY_DEGC_UPPERBOUND>;
 			lge,chilly-mv-alert	   = <4000>;
 			lge,chilly-ma-alert	   = <630>;
 			lge,chilly-ma-pct	   = <50>; 	// means 0.5C rate under batvol 4V
