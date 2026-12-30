@@ -321,6 +321,18 @@ config LGE_PERF_CPUFREQ_VOTE
 	  a policy without raising its maximum frequency. If disabled, the
 	  two parameters remain visible but writes have no effect.
 
+config LGE_PERF_INPUT_COMPAT
+	bool "LG two-stage input boost compatibility"
+	depends on MACH_LGE && ARCH_SDM845 && CPU_FREQ && CPU_INPUT_BOOST
+	depends on CPU_BOOST=n
+	help
+	  Accept the stock cpu_boost frequency and duration parameters in
+	  CPU Input Boost. Sustained input can use a second frequency floor
+	  without starting a second input handler. The legacy parameters are
+	  available under /sys/module/cpu_boost/parameters/ and share state
+	  with the native cpu_input_boost controls. Leave disabled if the
+	  device does not use the LG post-boot input settings.
+
 config LGE_PERF_POLICY_MIN
 	bool "Honor the CPUFreq policy floor with CPU Input Boost"
 	depends on MACH_LGE && ARCH_SDM845 && CPU_FREQ && CPU_INPUT_BOOST

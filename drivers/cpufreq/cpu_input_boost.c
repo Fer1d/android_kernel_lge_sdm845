@@ -37,14 +37,16 @@ static unsigned short input_boost_duration __read_mostly =
 static unsigned short wake_boost_duration __read_mostly =
 	CONFIG_WAKE_BOOST_DURATION_MS;
 
+#ifndef CONFIG_LGE_PERF_INPUT_COMPAT
 module_param(input_boost_freq_lp, uint, 0644);
 module_param(input_boost_freq_hp, uint, 0644);
+module_param(input_boost_duration, short, 0644);
+#endif
 module_param(max_boost_freq_lp, uint, 0644);
 module_param(max_boost_freq_hp, uint, 0644);
 module_param(cpu_freq_min_little, uint, 0644);
 module_param(cpu_freq_min_big, uint, 0644);
 
-module_param(input_boost_duration, short, 0644);
 module_param(wake_boost_duration, short, 0644);
 
 /* Available bits for boost state */
@@ -52,6 +54,7 @@ enum {
 	SCREEN_OFF,
 	INPUT_BOOST,
 	MAX_BOOST,
+	SUB_BOOST,
 };
 
 struct boost_drv {
@@ -76,15 +79,167 @@ static struct boost_drv boost_drv_g __read_mostly = {
 	.boost_waitq = __WAIT_QUEUE_HEAD_INITIALIZER(boost_drv_g.boost_waitq)
 };
 
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+/* Use the stock input cadence without registering a second input handler. */
+#define INPUT_INTERVAL_MS	40
+#define PRIMARY_BOOST_MS	200
+
+static DEFINE_SPINLOCK(input_lock);
+static unsigned long input_expires, last_kick;
+static unsigned int preceding_ms;
+static unsigned int sub_freq_lp, sub_freq_hp;
+
+struct input_votes {
+	unsigned int freq[NR_CPUS];
+	unsigned int *lp, *hp;
+};
+
+static struct input_votes primary = {
+	.lp = &input_boost_freq_lp, .hp = &input_boost_freq_hp,
+};
+static struct input_votes secondary = {
+	.lp = &sub_freq_lp, .hp = &sub_freq_hp,
+};
+
+
+/* Called with input_lock held. A pending expiry may safely run later. */
+static void reset_input_boost(struct boost_drv *b)
+{
+	clear_bit(SUB_BOOST, &b->state);
+	if (test_and_clear_bit(INPUT_BOOST, &b->state))
+		wake_up(&b->boost_waitq);
+}
+
+static unsigned int cluster_vote(const unsigned int *freq,
+				 const struct cpumask *mask)
+{
+	unsigned int cpu, floor = 0;
+
+	for_each_cpu(cpu, mask)
+		floor = max(floor, freq[cpu]);
+	return floor;
+}
+
+/* Built-in parameter writes are serialized by the module parameter lock. */
+static int set_input_freq(const char *buf, const struct kernel_param *kp)
+{
+	struct input_votes *votes = kp->arg;
+	unsigned int freq[NR_CPUS] = { 0 }, cpu, value;
+	unsigned long flags;
+	char *list, *next, *pair, *id;
+
+	if (!strnchr(buf, PAGE_SIZE, ':')) {
+		if (kstrtouint(buf, 10, &value))
+			return -EINVAL;
+		for_each_possible_cpu(cpu)
+			freq[cpu] = value;
+	} else {
+		memcpy(freq, votes->freq, sizeof(freq));
+		list = kstrdup(buf, GFP_KERNEL);
+		if (!list)
+			return -ENOMEM;
+		next = list;
+		while ((pair = strsep(&next, " \t\n"))) {
+			if (!*pair)
+				continue;
+			id = strsep(&pair, ":");
+			if (!pair || kstrtouint(id, 10, &cpu) ||
+			    cpu >= nr_cpu_ids || !cpu_possible(cpu) ||
+			    kstrtouint(pair, 10, &freq[cpu])) {
+				kfree(list);
+				return -EINVAL;
+			}
+		}
+		kfree(list);
+	}
+
+	memcpy(votes->freq, freq, sizeof(freq));
+	spin_lock_irqsave(&input_lock, flags);
+	*votes->lp = cluster_vote(freq, cpu_lp_mask);
+	*votes->hp = cluster_vote(freq, cpu_perf_mask);
+	reset_input_boost(&boost_drv_g);
+	spin_unlock_irqrestore(&input_lock, flags);
+	return 0;
+}
+
+static int get_input_freq(char *buf, const struct kernel_param *kp)
+{
+	struct input_votes *votes = kp->arg;
+	unsigned int cpu;
+	int len = 0;
+
+	for_each_possible_cpu(cpu)
+		len += scnprintf(buf + len, PAGE_SIZE - len, "%u:%u ",
+				 cpu, votes->freq[cpu]);
+	return len;
+}
+
+/* Keep writes through the native per-cluster knobs visible to the old ABI. */
+static int set_cluster_freq(const char *buf, const struct kernel_param *kp)
+{
+	const struct cpumask *mask = kp->arg == primary.lp ?
+				     cpu_lp_mask : cpu_perf_mask;
+	unsigned int cpu, value;
+	unsigned long flags;
+
+	if (kstrtouint(buf, 10, &value))
+		return -EINVAL;
+	for_each_cpu(cpu, mask)
+		primary.freq[cpu] = value;
+	spin_lock_irqsave(&input_lock, flags);
+	*(unsigned int *)kp->arg = value;
+	reset_input_boost(&boost_drv_g);
+	spin_unlock_irqrestore(&input_lock, flags);
+	return 0;
+}
+
+static int set_input_ms(const char *buf, const struct kernel_param *kp)
+{
+	unsigned long flags;
+	unsigned short ms;
+
+	if (kstrtou16(buf, 10, &ms))
+		return -EINVAL;
+	spin_lock_irqsave(&input_lock, flags);
+	input_boost_duration = ms;
+	reset_input_boost(&boost_drv_g);
+	spin_unlock_irqrestore(&input_lock, flags);
+	return 0;
+}
+
+static const struct kernel_param_ops input_freq_ops = {
+	.set = set_input_freq, .get = get_input_freq,
+};
+static const struct kernel_param_ops cluster_freq_ops = {
+	.set = set_cluster_freq, .get = param_get_uint,
+};
+static const struct kernel_param_ops input_ms_ops = {
+	.set = set_input_ms, .get = param_get_ushort,
+};
+module_param_cb(input_boost_freq_lp, &cluster_freq_ops,
+		&input_boost_freq_lp, 0644);
+module_param_cb(input_boost_freq_hp, &cluster_freq_ops,
+		&input_boost_freq_hp, 0644);
+module_param_cb(input_boost_duration, &input_ms_ops,
+		&input_boost_duration, 0644);
+__module_param_call("cpu_boost.", input_boost_freq, &input_freq_ops,
+		    &primary, 0644, -1, 0);
+__module_param_call("cpu_boost.", sub_boost_freq, &input_freq_ops,
+		    &secondary, 0644, -1, 0);
+__module_param_call("cpu_boost.", input_boost_ms, &input_ms_ops,
+		    &input_boost_duration, 0644, -1, 0);
+#endif
+
 static unsigned int get_input_boost_freq(struct cpufreq_policy *policy)
 {
-	unsigned int freq;
+	bool little = cpumask_test_cpu(policy->cpu, cpu_lp_mask);
+	unsigned int freq = little ? input_boost_freq_lp : input_boost_freq_hp;
 
-	if (cpumask_test_cpu(policy->cpu, cpu_lp_mask))
-		freq = max(input_boost_freq_lp, cpu_freq_min_little);
-	else
-		freq = max(input_boost_freq_hp, cpu_freq_min_big);
-
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	if (test_bit(SUB_BOOST, &boost_drv_g.state))
+		freq = little ? sub_freq_lp : sub_freq_hp;
+#endif
+	freq = max(freq, little ? cpu_freq_min_little : cpu_freq_min_big);
 	return min(freq, policy->max);
 }
 
@@ -135,6 +290,41 @@ bool should_kick_frame_boost(unsigned long timeout_ms)
 
 static void __cpu_input_boost_kick(struct boost_drv *b)
 {
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	unsigned long flags, now, delay;
+
+	spin_lock_irqsave(&input_lock, flags);
+	if (test_bit(SCREEN_OFF, &b->state) || !input_boost_duration ||
+	    (!input_boost_freq_lp && !input_boost_freq_hp))
+		goto out;
+
+	now = jiffies;
+	if (!test_bit(INPUT_BOOST, &b->state) ||
+	    time_after_eq(now, input_expires)) {
+		preceding_ms = 0;
+		clear_bit(SUB_BOOST, &b->state);
+		set_bit(INPUT_BOOST, &b->state);
+		wake_up(&b->boost_waitq);
+	} else {
+		if (time_before(now, last_kick +
+				msecs_to_jiffies(INPUT_INTERVAL_MS)))
+			goto out;
+		if ((sub_freq_lp || sub_freq_hp) &&
+		    preceding_ms < PRIMARY_BOOST_MS) {
+			preceding_ms += INPUT_INTERVAL_MS;
+			if (preceding_ms >= PRIMARY_BOOST_MS) {
+				set_bit(SUB_BOOST, &b->state);
+				wake_up(&b->boost_waitq);
+			}
+		}
+	}
+	last_kick = now;
+	delay = msecs_to_jiffies(input_boost_duration);
+	input_expires = now + delay;
+	mod_delayed_work(system_unbound_wq, &b->input_unboost, delay);
+out:
+	spin_unlock_irqrestore(&input_lock, flags);
+#else
 	if (test_bit(SCREEN_OFF, &b->state))
 		return;
 
@@ -145,6 +335,7 @@ static void __cpu_input_boost_kick(struct boost_drv *b)
 	if (!mod_delayed_work(system_unbound_wq, &b->input_unboost,
 			      msecs_to_jiffies(input_boost_duration)))
 		wake_up(&b->boost_waitq);
+#endif
 }
 
 void cpu_input_boost_kick(void)
@@ -191,8 +382,18 @@ static void input_unboost_worker(struct work_struct *work)
 	struct boost_drv *b = container_of(to_delayed_work(work),
 					   typeof(*b), input_unboost);
 
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	unsigned long flags;
+
+	spin_lock_irqsave(&input_lock, flags);
+	/* A newer input may already have rearmed this work. */
+	if (time_after_eq(jiffies, input_expires))
+		reset_input_boost(b);
+	spin_unlock_irqrestore(&input_lock, flags);
+#else
 	clear_bit(INPUT_BOOST, &b->state);
 	wake_up(&b->boost_waitq);
+#endif
 }
 
 static void max_unboost_worker(struct work_struct *work)
@@ -238,10 +439,16 @@ static int cpu_notifier_cb(struct notifier_block *nb, unsigned long action,
 	struct boost_drv *b = container_of(nb, typeof(*b), cpu_notif);
 	struct cpufreq_policy *policy = data;
 	unsigned int floor;
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	unsigned long flags;
+#endif
 
 	if (action != CPUFREQ_ADJUST)
 		return NOTIFY_OK;
 
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	spin_lock_irqsave(&input_lock, flags);
+#endif
 	if (test_bit(SCREEN_OFF, &b->state))
 		floor = get_min_freq(policy);
 	else if (test_bit(MAX_BOOST, &b->state))
@@ -250,6 +457,9 @@ static int cpu_notifier_cb(struct notifier_block *nb, unsigned long action,
 		floor = get_input_boost_freq(policy);
 	else
 		floor = get_min_freq(policy);
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	spin_unlock_irqrestore(&input_lock, flags);
+#endif
 
 	if (IS_ENABLED(CONFIG_LGE_PERF_POLICY_MIN))
 		floor = min(max(policy->min, floor), policy->max);
@@ -272,7 +482,16 @@ static int msm_drm_notifier_cb(struct notifier_block *nb,
 		clear_bit(SCREEN_OFF, &b->state);
 		__cpu_input_boost_kick_max(b, wake_boost_duration);
 	} else {
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+		unsigned long flags;
+
+		spin_lock_irqsave(&input_lock, flags);
 		set_bit(SCREEN_OFF, &b->state);
+		reset_input_boost(b);
+		spin_unlock_irqrestore(&input_lock, flags);
+#else
+		set_bit(SCREEN_OFF, &b->state);
+#endif
 		wake_up(&b->boost_waitq);
 	}
 
@@ -369,6 +588,17 @@ static int __init cpu_input_boost_init(void)
 	struct task_struct *thread;
 	int ret;
 
+#ifdef CONFIG_LGE_PERF_INPUT_COMPAT
+	unsigned int cpu;
+
+	/* Seed nonzero build defaults unless a boot parameter set the votes. */
+	cpu = cpumask_first(cpu_lp_mask);
+	if (cpu < nr_cpu_ids && !cluster_vote(primary.freq, cpu_lp_mask))
+		primary.freq[cpu] = input_boost_freq_lp;
+	cpu = cpumask_first(cpu_perf_mask);
+	if (cpu < nr_cpu_ids && !cluster_vote(primary.freq, cpu_perf_mask))
+		primary.freq[cpu] = input_boost_freq_hp;
+#endif
 	b->cpu_notif.notifier_call = cpu_notifier_cb;
 	b->cpu_notif.priority = INT_MAX - 2;
 	ret = cpufreq_register_notifier(&b->cpu_notif, CPUFREQ_POLICY_NOTIFIER);
