@@ -56,8 +56,9 @@ archive_builtin()
 
 		if [ -n "${CONFIG_LTO_CLANG}" ]; then
 			mv -f built-in.o built-in.o.tmp
-			${LLVM_AR} rcsT${KBUILD_ARFLAGS} built-in.o $(${AR} t built-in.o.tmp)
-			rm -f built-in.o.tmp
+			${AR} t built-in.o.tmp > .tmp_builtin.rsp
+			${LLVM_AR} rcsT${KBUILD_ARFLAGS} built-in.o @"$PWD/.tmp_builtin.rsp"
+			rm -f built-in.o.tmp .tmp_builtin.rsp
 		fi
 	fi
 }
@@ -246,6 +247,7 @@ cleanup()
 {
 	rm -f .old_version
 	rm -f .tmp_System.map
+	rm -f .tmp_builtin.rsp built-in.o.tmp
 	rm -f .tmp_kallsyms*
 	rm -f .tmp_version
 	rm -f .tmp_symversions

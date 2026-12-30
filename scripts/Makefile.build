@@ -478,33 +478,47 @@ $(sort $(subdir-obj-y)): $(subdir-ym) ;
 #
 ifdef builtin-target
 
+ifdef CONFIG_THIN_ARCHIVES
+# Write a single ordered line in bounded shell invocations. Unlike $(file),
+# this also works with make 3.8x and has no side effects during make -n.
+define write-archive-list
+printf '%s$(if $(word 129,$(1)),$(space),\n)' '$(wordlist 1,128,$(1))' $(2) $(3)
+$(if $(word 129,$(1)),@$(call write-archive-list,$(wordlist 129,$(words $(1)),$(1)),>>,$(3)))
+endef
+
 ifdef CONFIG_LTO_CLANG
   ifdef CONFIG_MODVERSIONS
-    # combine symversions for later processing
-    update_lto_symversions =				\
-	rm -f $@.symversions; 				\
-	for i in $(wildcard $(addsuffix .symversions,$^)); do \
-		cat $$i >> $@.symversions; \
-	done;
+    ar-symversions = $(wildcard $(addsuffix .symversions,$(filter-out FORCE,$^)))
+    update_lto_symversions = xargs -r cat < $(dot-target).sym.tmp > $@.symversions;
   endif
-  # rebuild the symbol table with llvm-ar to include IR files
-  update_lto_symtable = ;				\
-	mv -f $@ $@.tmp;				\
-	$(LLVM_AR) rcsT$(KBUILD_ARFLAGS) $@ 		\
-		$$($(AR) t $@.tmp); 			\
-	rm -f $@.tmp
+  # Rebuild the index for IR members without expanding `ar t` into argv.
+  update_lto_symtable = ; mv -f $@ $@.tmp; \
+	$(AR) t $@.tmp > $(dot-target).idx.tmp; \
+	$(LLVM_AR) rcsT$(KBUILD_ARFLAGS) $@ @$(abspath $(dot-target).idx.tmp); \
+	rm -f $@.tmp $(dot-target).idx.tmp
 endif
 
-ifdef CONFIG_THIN_ARCHIVES
-  cmd_make_builtin = $(update_lto_symversions)	\
-	rm -f $@; $(AR) rcSTP$(KBUILD_ARFLAGS)
-  cmd_make_empty_builtin = rm -f $@; $(AR) rcSTP$(KBUILD_ARFLAGS)
-  quiet_cmd_link_o_target = AR      $@
+# $(2): ar flags, $(3): ordered members, $(4): post-archive commands.
+# Keep the member and version lists in the saved signature, not in argv.
+ar-command = $(update_lto_symversions) rm -f $@; \
+	$(AR) $(2)$(KBUILD_ARFLAGS) $@ @$(abspath $(dot-target).ar.tmp) $(4)
+cmd_archive = $(ar-command) ; : $(3) : $(ar-symversions)
+quiet_cmd_archive = AR      $@
+define rule_archive
+	$(if $(filter quiet_,$(quiet)),echo '  $(quiet_cmd_archive)';) \
+	$(call write-archive-list,$(call escsq,$(3)),>,$(dot-target).ar.tmp)
+	$(if $(update_lto_symversions),@$(call write-archive-list,$(call escsq,$(ar-symversions)),>,$(dot-target).sym.tmp))
+	$(Q)set -e; $(ar-command); rm -f $(dot-target).ar.tmp $(dot-target).sym.tmp
+	@$(call write-archive-list,cmd_$@ := $(make-cmd),>,$(dot-target).cmd.tmp)
+	@mv -f $(dot-target).cmd.tmp $(dot-target).cmd
+endef
+
+$(builtin-target): $(obj-y) FORCE
+	$(call if_changed_rule,archive,rcSTP,$(filter $(obj-y),$^),$(if $(strip $(obj-y)),$(cmd_secanalysis)))
 else
   cmd_make_builtin = $(LD) $(ld_flags) -r -o
   cmd_make_empty_builtin = rm -f $@; $(AR) rcs$(KBUILD_ARFLAGS)
   quiet_cmd_link_o_target = LD      $@
-endif
 
 # If the list of objects to link is empty, just create an empty built-in.o
 cmd_link_o_target = $(if $(strip $(obj-y)),\
@@ -514,6 +528,7 @@ cmd_link_o_target = $(if $(strip $(obj-y)),\
 
 $(builtin-target): $(obj-y) FORCE
 	$(call if_changed,link_o_target)
+endif
 
 targets += $(builtin-target)
 endif # builtin-target
@@ -536,19 +551,14 @@ $(modorder-target): $(subdir-ym) FORCE
 #
 ifdef lib-target
 quiet_cmd_link_l_target = AR      $@
-
-ifdef CONFIG_THIN_ARCHIVES
-  cmd_link_l_target = 					\
-	$(update_lto_symversions)			\
-	rm -f $@; 					\
-	$(AR) rcsTP$(KBUILD_ARFLAGS) $@ $(lib-y)	\
-	$(update_lto_symtable)
-else
-  cmd_link_l_target = rm -f $@; $(AR) rcs$(KBUILD_ARFLAGS) $@ $(lib-y)
-endif
+cmd_link_l_target = rm -f $@; $(AR) rcs$(KBUILD_ARFLAGS) $@ $(lib-y)
 
 $(lib-target): $(lib-y) FORCE
+ifdef CONFIG_THIN_ARCHIVES
+	$(call if_changed_rule,archive,rcsTP,$(lib-y),$(update_lto_symtable))
+else
 	$(call if_changed,link_l_target)
+endif
 
 targets += $(lib-target)
 
@@ -615,32 +625,29 @@ $($(subst $(obj)/,,$(@:.o=-m)))), $^)
 
 cmd_link_multi-link = $(LD) $(ld_flags) -r -o $@ $(link_multi_deps) $(cmd_secanalysis)
 
-ifdef CONFIG_THIN_ARCHIVES
-  quiet_cmd_link_multi-y = AR      $@
-  cmd_link_multi-y = $(update_lto_symversions) \
-	rm -f $@; $(AR) rcSTP$(KBUILD_ARFLAGS) $@ $(link_multi_deps) \
-	$(update_lto_symtable)
-else
-  quiet_cmd_link_multi-y = LD      $@
-  cmd_link_multi-y = $(cmd_link_multi-link)
-endif
-
+quiet_cmd_link_multi-y = LD      $@
+cmd_link_multi-y = $(cmd_link_multi-link)
 quiet_cmd_link_multi-m = LD [M]  $@
-
-ifdef CONFIG_LTO_CLANG
-  # don't compile IR until needed
-  cmd_link_multi-m = $(cmd_link_multi-y)
-else
-  cmd_link_multi-m = $(cmd_link_multi-link)
-endif
+cmd_link_multi-m = $(cmd_link_multi-link)
 
 $(multi-used-y): FORCE
+ifdef CONFIG_THIN_ARCHIVES
+	$(call if_changed_rule,archive,rcSTP,$(link_multi_deps),$(update_lto_symtable))
+else
 	$(call if_changed,link_multi-y)
+endif
 
 $(multi-used-m): FORCE
+ifdef CONFIG_LTO_CLANG
+	$(call if_changed_rule,archive,rcSTP,$(link_multi_deps),$(update_lto_symtable))
+	@echo $(@:.o=.ko) > $(MODVERDIR)/$(@F:.o=.mod)
+	@$(call write-archive-list,$(call escsq,$(link_multi_deps)),>>,$(MODVERDIR)/$(@F:.o=.mod))
+	@$(if $(cmd_undef_syms),$(cmd_undef_syms) >> $(MODVERDIR)/$(@F:.o=.mod),:)
+else
 	$(call if_changed,link_multi-m)
 	@{ echo $(@:.o=.ko); echo $(link_multi_deps); \
 	   $(cmd_undef_syms); } > $(MODVERDIR)/$(@F:.o=.mod)
+endif
 
 $(call multi_depend, $(multi-used-y), .o, -objs -y)
 $(call multi_depend, $(multi-used-m), .o, -objs -y -m)
