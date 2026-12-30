@@ -293,7 +293,7 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 {
 	struct curseg_info *curseg;
 	struct page *page = NULL;
-	block_t blkaddr;
+	block_t blkaddr, loop_anchor;
 	unsigned int loop_cnt = 0;
 	unsigned int free_blocks = MAIN_SEGS(sbi) * sbi->blocks_per_seg -
 						valid_user_blocks(sbi);
@@ -302,9 +302,11 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 	/* get node pages in the current segment */
 	curseg = CURSEG_I(sbi, CURSEG_WARM_NODE);
 	blkaddr = NEXT_FREE_BLKADDR(sbi, curseg);
+	loop_anchor = blkaddr;
 
 	while (1) {
 		struct fsync_inode_entry *entry;
+		block_t next_blkaddr;
 
 		if (!f2fs_is_valid_blkaddr(sbi, blkaddr, META_POR))
 			return 0;
@@ -358,21 +360,25 @@ static int find_fsync_dnodes(struct f2fs_sb_info *sbi, struct list_head *head,
 		if (IS_INODE(page) && is_dent_dnode(page))
 			entry->last_dentry = blkaddr;
 next:
-		/* sanity check in order to detect looped node chain */
-		if (++loop_cnt >= free_blocks ||
-			blkaddr == next_blkaddr_of_node(page)) {
+		next_blkaddr = next_blkaddr_of_node(page);
+		f2fs_put_page(page, 1);
+
+		/*
+		 * Brent's cycle detection: double the span between anchors
+		 * without reading or locking any additional pages.
+		 */
+		if (++loop_cnt >= free_blocks || next_blkaddr == blkaddr ||
+		    next_blkaddr == loop_anchor) {
 			f2fs_notice(sbi, "%s: detect looped node chain, blkaddr:%u, next:%u",
-				    __func__, blkaddr,
-				    next_blkaddr_of_node(page));
-			f2fs_put_page(page, 1);
+				    __func__, blkaddr, next_blkaddr);
 			err = -EINVAL;
 			break;
 		}
+		if (is_power_of_2(loop_cnt))
+			loop_anchor = next_blkaddr;
 
 		/* check next segment */
-		blkaddr = next_blkaddr_of_node(page);
-		f2fs_put_page(page, 1);
-
+		blkaddr = next_blkaddr;
 		f2fs_ra_meta_pages_cond(sbi, blkaddr);
 	}
 	return err;
