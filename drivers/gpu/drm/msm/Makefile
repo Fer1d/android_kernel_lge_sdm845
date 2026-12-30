@@ -5,6 +5,7 @@ ccflags-y += -Idrivers/gpu/drm/msm/sde
 ccflags-y += -Idrivers/media/platform/msm/sde/rotator
 ccflags-y += -Idrivers/gpu/drm/msm/hdmi
 ccflags-$(CONFIG_LGE_PM_PRM) += -Idrivers/soc/qcom/lge/power
+ccflags-$(CONFIG_LGE_PM_GBM) += -Idrivers/soc/qcom/lge/power
 
 msm_drm-y := \
 	dp/dp_usbpd.o \

@@ -42,6 +42,9 @@
 #define SDE_PSTATES_MAX (SDE_STAGE_MAX * 4)
 #define SDE_MULTIRECT_PLANE_MAX (SDE_STAGE_MAX * 2)
 
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+#include "vfps/lge_vfps.h"
+#endif
 #ifdef CONFIG_LGE_PM_PRM
 #include "fbcn/lge_intm.h"
 #endif
@@ -2368,7 +2371,7 @@ enum sde_intf_mode sde_crtc_get_intf_mode(struct drm_crtc *crtc)
 	return INTF_MODE_NONE;
 }
 
-static void sde_crtc_vblank_cb(void *data)
+static void sde_crtc_vblank_cb(void *data, bool primary)
 {
 	struct drm_crtc *crtc = (struct drm_crtc *)data;
 	struct sde_crtc *sde_crtc = to_sde_crtc(crtc);
@@ -2380,7 +2383,11 @@ static void sde_crtc_vblank_cb(void *data)
 		sde_crtc->vblank_cb_count++;
 
 	sde_crtc->vblank_last_cb_time = ktime_get();
-	sysfs_notify_dirent(sde_crtc->vsync_event_sf);
+	/* Throttle only the SF notification. DRM must account for every vblank. */
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+	if (!primary || !lge_vfps_check_internal())
+#endif
+		sysfs_notify_dirent(sde_crtc->vsync_event_sf);
 
 	drm_crtc_handle_vblank(crtc);
 	DRM_DEBUG_VBL("crtc%d\n", crtc->base.id);
@@ -3729,6 +3736,9 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 	struct sde_kms *sde_kms;
 	struct sde_crtc_state *cstate;
 	bool is_error, reset_req;
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+	bool primary = false;
+#endif
 	enum sde_crtc_idle_pc_state idle_pc_state;
 	unsigned long flags;
 
@@ -3778,6 +3788,9 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 				crtc->state);
 		if (sde_encoder_prepare_for_kickoff(encoder, &params))
 			reset_req = true;
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+		primary |= params.is_primary;
+#endif
 
 		if (idle_pc_state != IDLE_PC_NONE)
 			sde_encoder_control_idle_pc(encoder,
@@ -3811,6 +3824,10 @@ void sde_crtc_commit_kickoff(struct drm_crtc *crtc,
 				SDE_EVTLOG_FUNC_CASE2);
 	}
 	sde_crtc->play_count++;
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+	if (primary)
+		lge_vfps_frame();
+#endif
 
 #ifdef CONFIG_LGE_PM_PRM
 	if (lge_prm_get_info(LGE_PRM_INFO_FBCN_ENABLED))

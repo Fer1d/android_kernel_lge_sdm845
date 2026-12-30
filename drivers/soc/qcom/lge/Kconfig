@@ -303,6 +303,14 @@ config LGE_PM_DEBUG
         help
 	  LGE PM Debug Feature
 
+config LGE_PM_GBM
+	bool "LG game battery monitor display support"
+	depends on MACH_SDM845_JUDYLN_LAO_COM && DRM_MSM=y && DRM_MSM_DSI_STAGING
+	depends on LGE_DISPLAY_COMMON && LGE_PM_PRM=n
+	help
+	  Provide LG VFPS and screen blank notifications for gbmd without
+	  enabling the separate Triton CPU and FBCN policies.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help

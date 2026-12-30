@@ -53,48 +53,22 @@ static struct attribute_group sben_fs_attrs_group = {
 	.attrs = sben_fs_attrs,
 };
 
-int lge_sben_sysfs_create(void) {
-	int ret = 0;
-	struct class *cn = NULL;
-	static struct device *sysfs_dev = NULL;
+int lge_sben_init(void)
+{
+	struct class *cn;
+	struct device *dev;
+	int ret;
 
 	ret = lge_prm_get_class_node(&cn);
 	if (ret)
-		return -EPROBE_DEFER;
-
-	if (!sysfs_dev) {
-		sysfs_dev = device_create(cn, NULL, 0, NULL, "sben");
-		if (IS_ERR_OR_NULL(sysfs_dev)) {
-			pr_err(PRM_TAG "Failed to create sben sysfs_dev\n");
-			return -ENODEV;
-		}
-
-		ret = sysfs_create_group(&sysfs_dev->kobj, &sben_fs_attrs_group);
-		if (ret) {
-			pr_err(PRM_TAG "Failed to create sben sub_sysfs\n");
-			return -ENODEV;
-		}
-	} else {
-		pr_err(PRM_TAG "sben sysfs_dev already exist\n");
-	}
-
-
-
-	g_sysfs_dev = sysfs_dev;
-	return 0;
-}
-
-int lge_sben_init(void)
-{
-	int ret = 0;
-
-	ret = lge_sben_sysfs_create();
-	if (ret) {
-		pr_err(PRM_TAG "Error sben sysfs creation, %d\n", ret);
 		return ret;
-	}
-
-	pr_err(PRM_TAG "LGE SBEN probe done\n");
-	return 0;
+	dev = device_create(cn, NULL, 0, NULL, "sben");
+	if (IS_ERR(dev))
+		return PTR_ERR(dev);
+	ret = sysfs_create_group(&dev->kobj, &sben_fs_attrs_group);
+	if (ret)
+		device_unregister(dev);
+	else
+		g_sysfs_dev = dev;
+	return ret;
 }
-

@@ -89,11 +89,11 @@ void sde_encoder_get_hw_resources(struct drm_encoder *encoder,
  * sde_encoder_register_vblank_callback - provide callback to encoder that
  *	will be called on the next vblank.
  * @encoder:	encoder pointer
- * @cb:		callback pointer, provide NULL to deregister and disable IRQs
+ * @cb:		callback with user data and primary display flag, or NULL
  * @data:	user data provided to callback
  */
 void sde_encoder_register_vblank_callback(struct drm_encoder *encoder,
-		void (*cb)(void *), void *data);
+		void (*cb)(void *, bool primary), void *data);
 
 /**
  * sde_encoder_register_frame_event_callback - provide callback to encoder that

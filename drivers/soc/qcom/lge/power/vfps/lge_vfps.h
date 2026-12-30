@@ -16,10 +16,9 @@
 
 #include <linux/err.h>
 #include "main/lge_prm.h"
-#include "sde/sde_crtc.h"
 
 bool lge_vfps_check_internal(void);
-void lge_vfps_set_encoder(struct drm_encoder *encoder);
+void lge_vfps_frame(void);
 
 int lge_vfps_init(void);
 #endif // _LGE_VFPS_H_

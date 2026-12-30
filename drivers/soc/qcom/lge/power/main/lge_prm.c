@@ -11,6 +11,7 @@
  * GNU General Public License for more details.
  *
  */
+#include <linux/module.h>
 #include <linux/sysfs.h>
 #include <linux/device.h>
 #include <uapi/drm/sde_drm.h>
@@ -18,17 +19,20 @@
 #include <linux/of.h>
 
 #include "lge_prm.h"
-#include "fbcn/lge_fbcn.h"
-#include "fbcn/lge_intm.h"
 #include "vfps/lge_vfps.h"
 #include "sben/lge_sben.h"
+#ifdef CONFIG_LGE_PM_PRM
+#include "fbcn/lge_fbcn.h"
+#include "fbcn/lge_intm.h"
 #include "triton/lge_triton.h"
+#endif
 
 static struct lge_prm prm = {
 	.cnode        = NULL,
 	.enable_mask  = LGE_PRM_INIT_DONE,
 	.init_mask    = LGE_PRM_INIT_MAX,
-	.display_mode = LGE_PRM_DISPLAY_OFF
+	.display_mode = SDE_MODE_DPMS_OFF,
+	.prm_lock = __MUTEX_INITIALIZER(prm.prm_lock),
 };
 
 void lge_prm_display_set_power_mode(int power_mode)
@@ -37,13 +41,14 @@ void lge_prm_display_set_power_mode(int power_mode)
 
 	prm.display_mode = power_mode;
 
-	mutex_unlock(&prm.prm_lock);
-
 	if (prm.enable_mask & LGE_PRM_INIT_SBEN)
 		lge_sben_notify();
+	mutex_unlock(&prm.prm_lock);
 
+#ifdef CONFIG_LGE_PM_PRM
 	if (prm.enable_mask & LGE_PRM_INIT_FBCN)
 		lge_intv_panel_power_notify();
+#endif
 }
 
 int lge_prm_get_info(int info)
@@ -97,9 +102,10 @@ static int lge_prm_probe(struct platform_device *pdev)
 
 	if (!cn) {
 		cn = class_create(THIS_MODULE, "power");
-		if (IS_ERR_OR_NULL(cn)) {
-			pr_err(PRM_TAG "Failed to create power class node\n");
-			return -EPROBE_DEFER;
+		if (IS_ERR(cn)) {
+			ret = PTR_ERR(cn);
+			cn = NULL;
+			return ret;
 		}
 		prm.cnode = cn;
 	}
@@ -111,8 +117,6 @@ static int lge_prm_probe(struct platform_device *pdev)
 
 	node = pdev->dev.of_node;
 
-	mutex_init(&prm.prm_lock);
-
 	mutex_lock(&prm.prm_lock);
 
 	/* Get properties */
@@ -122,11 +126,13 @@ static int lge_prm_probe(struct platform_device *pdev)
 	if (of_property_read_bool(node, "lge,sben-enabled"))
 		prm.enable_mask |= LGE_PRM_INIT_SBEN;
 
+#ifdef CONFIG_LGE_PM_PRM
 	if (of_property_read_bool(node, "lge,fbcn-enabled"))
 		prm.enable_mask |= LGE_PRM_INIT_FBCN;
 
 	if (of_property_read_bool(node, "lge,triton-enabled"))
 		prm.enable_mask |= LGE_PRM_INIT_TRITON;
+#endif
 
 	/* Masking init_mask */
 	prm.init_mask &= prm.enable_mask;
@@ -162,6 +168,7 @@ static int lge_prm_probe(struct platform_device *pdev)
 			pr_err(PRM_TAG "LGE SBEN is not enabled\n");
 	}
 
+#ifdef CONFIG_LGE_PM_PRM
 	/* FBCN */
 	if (prm.init_mask & LGE_PRM_INIT_FBCN) {
 		ret = lge_fbcn_init();
@@ -190,6 +197,7 @@ static int lge_prm_probe(struct platform_device *pdev)
 			pr_err(PRM_TAG "LGE TRITON is not enabled\n");
 	}
 
+#endif
 	mutex_unlock(&prm.prm_lock);
 
 	/* Probe defer until init_mask to 0x0 */
@@ -220,6 +228,7 @@ static struct platform_driver lge_prm_driver = {
 	.driver         = {
 		.name   = "lge-prm",
 		.owner  = THIS_MODULE,
+		.suppress_bind_attrs = true,
 		.of_match_table = lge_prm_match,
 	},
 };

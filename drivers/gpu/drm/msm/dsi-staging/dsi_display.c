@@ -48,8 +48,8 @@
 extern int lge_get_mfts_mode(void);
 #endif
 
-#ifdef CONFIG_LGE_PM_PRM
-#include "../../../soc/qcom/lge/power/main/lge_prm.h"
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+#include "main/lge_prm.h"
 #endif
 
 #define to_dsi_display(x) container_of(x, struct dsi_display, host)
@@ -1076,10 +1076,6 @@ int dsi_display_set_power(struct drm_connector *connector,
 	pr_info("+++ power_mode=%d\n", power_mode);
 #endif
 
-#ifdef CONFIG_LGE_PM_PRM
-	lge_prm_display_set_power_mode(power_mode);
-#endif
-
 	switch (power_mode) {
 	case SDE_MODE_DPMS_LP1:
 		rc = dsi_panel_set_lp1(display->panel);
@@ -1094,7 +1090,11 @@ int dsi_display_set_power(struct drm_connector *connector,
 
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
 	mutex_unlock(&display->display_lock);
+#endif
+	if (rc)
+		return rc;
 
+#if IS_ENABLED(CONFIG_LGE_DISPLAY_COMMON)
 	if ((display->panel->lge.use_dim_ctrl) &&
 			(power_mode != SDE_MODE_DPMS_ON)) {
 		display->panel->lge.bc_dim_en = BC_DIM_OFF;
@@ -1140,6 +1140,10 @@ int dsi_display_set_power(struct drm_connector *connector,
 		mutex_unlock(&bd->ops_lock);
 
 	pr_info("--- power_mode=%d\n", power_mode);
+#endif
+#if defined(CONFIG_LGE_PM_PRM) || defined(CONFIG_LGE_PM_GBM)
+	if (!rc && display == primary_display)
+		lge_prm_display_set_power_mode(power_mode);
 #endif
 
 	return rc;
@@ -7065,6 +7069,12 @@ int dsi_display_post_enable(struct dsi_display *display)
 		dsi_display_clk_ctrl(display->dsi_clk_handle,
 			DSI_ALL_CLKS, DSI_CLK_OFF);
 
+#if defined(CONFIG_LGE_PM_GBM)
+	/* The first enable need not be accompanied by a DPMS transition. */
+	if (!rc && display == primary_display &&
+	    display->panel->lge.lp_state == LGE_PANEL_NOLP)
+		lge_prm_display_set_power_mode(SDE_MODE_DPMS_ON);
+#endif
 	mutex_unlock(&display->display_lock);
 	return rc;
 }
