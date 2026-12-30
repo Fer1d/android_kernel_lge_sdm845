@@ -1781,6 +1781,7 @@ static ssize_t max_comp_streams_store(struct device *dev,
 	return len;
 }
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
 /*
  * Parse "key=value" pairs, in-place. Kernel 4.14+ has next_arg() in
  * lib/cmdline.c; provide a local copy for this 4.9 tree.
@@ -1836,6 +1837,7 @@ static char *zram_next_arg(char *args, char **param, char **val)
 	/* Chew up trailing spaces. */
 	return skip_spaces(next);
 }
+#endif
 
 static void comp_algorithm_set(struct zram *zram, u32 prio, const char *alg)
 {
@@ -1914,6 +1916,33 @@ static ssize_t comp_algorithm_store(struct device *dev,
 }
 
 #ifdef CONFIG_ZRAM_MULTI_COMP
+static ssize_t recomp_immediate_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(zram->recomp_immediate));
+}
+
+static ssize_t recomp_immediate_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	unsigned int budget;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &budget);
+	if (ret)
+		return ret;
+	if (budget >= ZRAM_MAX_COMPS)
+		return -EINVAL;
+
+	down_write(&zram->init_lock);
+	WRITE_ONCE(zram->recomp_immediate, budget);
+	up_write(&zram->init_lock);
+	return len;
+}
+
 static ssize_t recomp_algorithm_show(struct device *dev,
 				     struct device_attribute *attr,
 				     char *buf)
@@ -2441,7 +2470,12 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 	int ret = 0;
 	unsigned long alloced_pages;
 	unsigned long handle = 0;
-	unsigned int comp_len = 0;
+	unsigned int comp_len = 0, alloc_len = 0;
+	u32 prio = ZRAM_PRIMARY_COMP;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	unsigned int attempts = 0, budget;
+	bool incompressible = false;
+#endif
 	void *src, *dst, *mem;
 	struct zcomp_strm *zstrm;
 	struct page *page = bvec->bv_page;
@@ -2458,73 +2492,97 @@ static int __zram_bvec_write(struct zram *zram, struct bio_vec *bvec,
 	}
 	kunmap_atomic(mem);
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	budget = READ_ONCE(zram->recomp_immediate);
+#endif
 compress_again:
-	zstrm = zcomp_stream_get(zram->comps[ZRAM_PRIMARY_COMP]);
+	zstrm = zcomp_stream_get(zram->comps[prio]);
 	src = kmap_atomic(page);
 	ret = zcomp_compress(zstrm, src, &comp_len);
 	kunmap_atomic(src);
 
-	if (unlikely(ret)) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
-		pr_err("Compression failed! err=%d\n", ret);
-		zs_free(zram->mem_pool, handle);
-		return ret;
+	if (unlikely(ret || (handle && comp_len > alloc_len))) {
+		zcomp_stream_put(zram->comps[prio]);
+		if (handle) {
+			zs_free(zram->mem_pool, handle);
+			handle = 0;
+		}
+		if (ret && prio == ZRAM_PRIMARY_COMP) {
+			pr_err_ratelimited("Compression failed! err=%d\n", ret);
+			return ret;
+		}
+		/* A secondary error or a larger retry must not lose the page. */
+		ret = 0;
+		goto store_raw;
+	}
+	if (handle)
+		goto store;
+
+	if (comp_len >= huge_class_size) {
+		zcomp_stream_put(zram->comps[prio]);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+		/* Only configured compressors consume the per-write budget. */
+		if (attempts < budget && zram->num_active_comps > 1) {
+			while (++prio < ZRAM_MAX_COMPS) {
+				if (!zram->comps[prio])
+					continue;
+				attempts++;
+				goto compress_again;
+			}
+		}
+		incompressible = attempts &&
+				 attempts + 1 == zram->num_active_comps;
+#endif
+store_raw:
+		prio = ZRAM_PRIMARY_COMP;
+		comp_len = PAGE_SIZE;
 	}
 
-	if (comp_len >= huge_class_size)
-		comp_len = PAGE_SIZE;
-	/*
-	 * handle allocation has 2 paths:
-	 * a) fast path is executed with preemption disabled (for
-	 *  per-cpu streams) and has __GFP_DIRECT_RECLAIM bit clear,
-	 *  since we can't sleep;
-	 * b) slow path enables preemption and attempts to allocate
-	 *  the page with __GFP_DIRECT_RECLAIM bit set. we have to
-	 *  put per-cpu compression stream and, thus, to re-do
-	 *  the compression once handle is allocated.
-	 *
-	 * if we have a 'non-null' handle here then we are coming
-	 * from the slow path and handle has already been allocated.
-	 */
-	if (!handle)
-		handle = zs_malloc(zram->mem_pool, comp_len,
-				__GFP_KSWAPD_RECLAIM |
-				__GFP_NOWARN |
-				__GFP_HIGHMEM |
-				__GFP_MOVABLE |
-				__GFP_CMA);
+	handle = zs_malloc(zram->mem_pool, comp_len,
+			__GFP_KSWAPD_RECLAIM | __GFP_NOWARN |
+			__GFP_HIGHMEM | __GFP_MOVABLE | __GFP_CMA);
 	if (!handle) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+		/*
+		 * Drop the per-CPU stream before reclaim. Only the selected
+		 * algorithm needs to run again; raw pages need no stream.
+		 */
+		if (comp_len != PAGE_SIZE)
+			zcomp_stream_put(zram->comps[prio]);
 		atomic64_inc(&zram->stats.writestall);
-		handle = zs_malloc(zram->mem_pool, comp_len,
+		alloc_len = comp_len;
+		handle = zs_malloc(zram->mem_pool, alloc_len,
 				GFP_NOIO | __GFP_HIGHMEM |
 				__GFP_MOVABLE | __GFP_CMA);
-		if (handle)
+		if (!handle)
+			return -ENOMEM;
+		if (comp_len != PAGE_SIZE)
 			goto compress_again;
-		return -ENOMEM;
 	}
 
+store:
 	alloced_pages = zs_get_total_pages(zram->mem_pool);
 	update_used_max(zram, alloced_pages);
 	zram_policy_event(zram);
 
 	if (zram->limit_pages && alloced_pages > zram->limit_pages) {
-		zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+		if (comp_len != PAGE_SIZE)
+			zcomp_stream_put(zram->comps[prio]);
 		zs_free(zram->mem_pool, handle);
 		return -ENOMEM;
 	}
 
 	dst = zs_map_object(zram->mem_pool, handle, ZS_MM_WO);
 
-	src = zstrm->buffer;
-	if (comp_len == PAGE_SIZE)
+	if (comp_len == PAGE_SIZE) {
 		src = kmap_atomic(page);
-	memcpy(dst, src, comp_len);
-	if (comp_len == PAGE_SIZE)
+		copy_page(dst, src);
 		kunmap_atomic(src);
-
-	zcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);
+	} else {
+		memcpy(dst, zstrm->buffer, comp_len);
+	}
 	zs_unmap_object(zram->mem_pool, handle);
+	if (comp_len != PAGE_SIZE)
+		zcomp_stream_put(zram->comps[prio]);
 	atomic64_add(comp_len, &zram->stats.compr_data_size);
 out:
 	/*
@@ -2536,6 +2594,10 @@ out:
 
 	if (comp_len == PAGE_SIZE) {
 		zram_set_flag(zram, index, ZRAM_HUGE);
+#ifdef CONFIG_ZRAM_MULTI_COMP
+		if (incompressible)
+			zram_set_flag(zram, index, ZRAM_INCOMPRESSIBLE);
+#endif
 		atomic64_inc(&zram->stats.huge_pages);
 		atomic64_inc(&zram->stats.huge_pages_since);
 	}
@@ -2543,8 +2605,10 @@ out:
 	if (flags) {
 		zram_set_flag(zram, index, flags);
 		zram_set_element(zram, index, element);
-	}  else {
+	} else {
 		zram_set_handle(zram, index, handle);
+		if (prio != ZRAM_PRIMARY_COMP)
+			zram_set_priority(zram, index, prio);
 		zram_set_obj_size(zram, index, comp_len);
 		zram_update_low_compress(zram, index, comp_len);
 	}
@@ -2809,6 +2873,7 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_ZRAM_MULTI_COMP
 static int zram_recompress(struct zram *zram, u32 index, struct page *page,
 			   u32 threshold, u32 prio, u32 prio_max)
 {
@@ -3068,6 +3133,7 @@ release_init_lock:
 	up_read(&zram->init_lock);
 	return ret;
 }
+#endif
 
 static void zram_destroy_comps(struct zram *zram)
 {
@@ -3098,6 +3164,9 @@ static void zram_reset_device(struct zram *zram)
 			       10, 0, zram->disksize, 0);
 
 	zram->limit_pages = 0;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	WRITE_ONCE(zram->recomp_immediate, 0);
+#endif
 #ifdef CONFIG_ZRAM_POOL_POLICY
 	mutex_lock(&zram->policy_lock);
 	zram->policy_enabled = false;
@@ -3366,6 +3435,7 @@ static DEVICE_ATTR_RW(max_comp_streams);
 static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_MULTI_COMP
 static DEVICE_ATTR_RW(recomp_algorithm);
+static DEVICE_ATTR_RW(recomp_immediate);
 static DEVICE_ATTR_WO(recompress);
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -3395,6 +3465,7 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_comp_algorithm.attr,
 #ifdef CONFIG_ZRAM_MULTI_COMP
 	&dev_attr_recomp_algorithm.attr,
+	&dev_attr_recomp_immediate.attr,
 	&dev_attr_recompress.attr,
 #endif
 #ifdef CONFIG_ZRAM_WRITEBACK
@@ -3659,6 +3730,9 @@ static void destroy_devices(void)
 static int __init zram_init(void)
 {
 	int ret;
+
+	BUILD_BUG_ON(ZRAM_MAX_COMPS - 1 > ZRAM_COMP_PRIORITY_MASK);
+	BUILD_BUG_ON(ZRAM_IDLE_COUNT_SHIFT + ZRAM_IDLE_COUNT_BITS > BITS_PER_LONG);
 
 	ret = cpuhp_setup_state_multi(CPUHP_ZCOMP_PREPARE, "block/zram:prepare",
 				      zcomp_cpu_up_prepare, zcomp_cpu_dead);

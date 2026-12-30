@@ -156,6 +156,9 @@ struct zram {
 	u64 disksize;	/* bytes */
 	const char *comp_algs[ZRAM_MAX_COMPS];
 	s8 num_active_comps;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	u8 recomp_immediate;	/* Extra compression attempts per huge write */
+#endif
 	/*
 	 * zram is claimed so open request will be failed
 	 */

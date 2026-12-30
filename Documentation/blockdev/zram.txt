@@ -130,6 +130,27 @@ to list all of them using, for instance, /proc/crypto or any other
 method. This, however, has an advantage of permitting the usage of
 custom crypto compression modules (implementing S/W or H/W compression).
 
+3a) Optional immediate recompression (CONFIG_ZRAM_MULTI_COMP)
+
+Configure secondary compressors before setting disksize, for example:
+
+	echo 'algo=zstd priority=1' > /sys/block/zram0/recomp_algorithm
+
+The per-device recomp_immediate attribute sets the maximum number of
+additional compressors to try on a new write (0 through 3). It defaults
+to 0 and is cleared on reset. It can be changed while the device is in use:
+
+	echo 1 > /sys/block/zram0/recomp_immediate
+
+Only pages that would otherwise be stored uncompressed are candidates.
+Configured secondary algorithms are tried in priority order, skipping
+empty slots. Stop at the first result below the huge class size. If a
+secondary compressor fails, fall back to storing the original page.
+A limited budget does not prevent later manual recompression with untried
+algorithms.
+This trades CPU time and potentially higher write latency for memory savings.
+Changing the budget does not rewrite existing pages or trigger writeback.
+
 4) Set Disksize
 Set disk size by writing the value to sysfs node 'disksize'.
 The value can be either in bytes or you can use mem suffixes.
