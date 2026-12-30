@@ -45,6 +45,62 @@ static struct events events_group;
 static struct task_struct *events_notify_thread;
 
 /**************************sysfs start********************************/
+#ifdef CONFIG_LGE_PERF_STATS
+/* kernel_param_lock() serializes these counters and the vote setters. */
+struct vote_stats {
+	u64 success;
+	u64 withdraw;
+	u64 failed;
+};
+static struct vote_stats min_stats, max_stats;
+static u64 policy_failed, rollback_failed;
+
+static void record_vote(bool floor, int ret, const cpumask_t *mask)
+{
+	struct vote_stats *stats = floor ? &min_stats : &max_stats;
+	unsigned int cpu;
+
+	if (ret) {
+		stats->failed++;
+		return;
+	}
+
+	/* Count a successful write once, using the final vote for each CPU. */
+	stats->success++;
+	for_each_cpu(cpu, mask) {
+		const struct cpu_status *st = &per_cpu(cpu_stats, cpu);
+
+		if (floor ? !st->min : st->max == UINT_MAX) {
+			stats->withdraw++;
+			break;
+		}
+	}
+}
+
+static int get_perf_stats(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE,
+		"min_success=%llu min_withdraw=%llu min_failed=%llu\n"
+		"max_success=%llu max_withdraw=%llu max_failed=%llu\n"
+		"policy_failed=%llu rollback_failed=%llu",
+		min_stats.success, min_stats.withdraw, min_stats.failed,
+		max_stats.success, max_stats.withdraw, max_stats.failed,
+		policy_failed, rollback_failed);
+}
+
+/* parse_one() calls .set unconditionally for a boot argument with a value. */
+static int reject_perf_stats(const char *buf, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops param_ops_perf_stats = {
+	.set = reject_perf_stats,
+	.get = get_perf_stats,
+};
+module_param_cb(perf_stats, &param_ops_perf_stats, NULL, 0444);
+#endif
+
 /* Validate the entire CPU:kHz list before publishing any votes. */
 static int parse_votes(char *buf, unsigned int *votes, cpumask_t *mask)
 {
@@ -67,7 +123,7 @@ static int parse_votes(char *buf, unsigned int *votes, cpumask_t *mask)
 }
 
 /* A vote from an offline sibling still applies to its shared policy. */
-static int refresh_policies(const cpumask_t *mask)
+static int refresh_policies(const cpumask_t *mask, bool rollback)
 {
 	struct cpufreq_policy *policy;
 	cpumask_t pending;
@@ -86,6 +142,14 @@ static int refresh_policies(const cpumask_t *mask)
 
 			cpumask_andnot(&pending, &pending, policy->related_cpus);
 			err = cpufreq_update_policy(cpu);
+#ifdef CONFIG_LGE_PERF_STATS
+			if (err) {
+				if (rollback)
+					rollback_failed++;
+				else
+					policy_failed++;
+			}
+#endif
 			if (err && !ret)
 				ret = err;
 		}
@@ -120,33 +184,44 @@ static int set_cpu_freq(const char *buf, bool floor)
 
 	if (!IS_ENABLED(CONFIG_LGE_PERF_CPUFREQ_VOTE))
 		return 0;
-	if (!READ_ONCE(votes_ready))
-		return -EAGAIN;
-	if (!buf)
-		return -EINVAL;
+	if (!READ_ONCE(votes_ready)) {
+		ret = -EAGAIN;
+		goto out;
+	}
+	if (!buf) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	votes = kcalloc(nr_cpu_ids, sizeof(*votes), GFP_KERNEL);
-	if (!votes)
-		return -ENOMEM;
+	if (!votes) {
+		ret = -ENOMEM;
+		goto out;
+	}
 	list = kstrdup(buf, GFP_KERNEL);
 	if (!list) {
-		kfree(votes);
-		return -ENOMEM;
+		ret = -ENOMEM;
+		goto free_votes;
 	}
 	ret = parse_votes(list, votes, &mask);
 	kfree(list);
 	if (!ret) {
 		get_online_cpus();
 		swap_votes(&mask, votes, floor);
-		ret = refresh_policies(&mask);
+		ret = refresh_policies(&mask, false);
 		if (ret) {
 			/* Undo a partial update across clock domains. */
 			swap_votes(&mask, votes, floor);
-			refresh_policies(&mask);
+			refresh_policies(&mask, true);
 		}
 		put_online_cpus();
 	}
+free_votes:
 	kfree(votes);
+out:
+#ifdef CONFIG_LGE_PERF_STATS
+	record_vote(floor, ret, &mask);
+#endif
 	return ret;
 }
 

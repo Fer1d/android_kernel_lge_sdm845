@@ -101,6 +101,27 @@ static struct input_votes secondary = {
 	.lp = &sub_freq_lp, .hp = &sub_freq_hp,
 };
 
+#ifdef CONFIG_LGE_PERF_STATS
+static unsigned long primary_starts, secondary_starts;
+
+static int get_input_stats(char *buf, const struct kernel_param *kp)
+{
+	return scnprintf(buf, PAGE_SIZE, "primary=%lu secondary=%lu",
+			 READ_ONCE(primary_starts),
+			 READ_ONCE(secondary_starts));
+}
+
+static int reject_input_stats(const char *buf, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops input_stats_ops = {
+	.set = reject_input_stats,
+	.get = get_input_stats,
+};
+module_param_cb(input_stats, &input_stats_ops, NULL, 0444);
+#endif
 
 /* Called with input_lock held. A pending expiry may safely run later. */
 static void reset_input_boost(struct boost_drv *b)
@@ -304,6 +325,9 @@ static void __cpu_input_boost_kick(struct boost_drv *b)
 		preceding_ms = 0;
 		clear_bit(SUB_BOOST, &b->state);
 		set_bit(INPUT_BOOST, &b->state);
+#ifdef CONFIG_LGE_PERF_STATS
+		primary_starts++;
+#endif
 		wake_up(&b->boost_waitq);
 	} else {
 		if (time_before(now, last_kick +
@@ -314,6 +338,9 @@ static void __cpu_input_boost_kick(struct boost_drv *b)
 			preceding_ms += INPUT_INTERVAL_MS;
 			if (preceding_ms >= PRIMARY_BOOST_MS) {
 				set_bit(SUB_BOOST, &b->state);
+#ifdef CONFIG_LGE_PERF_STATS
+				secondary_starts++;
+#endif
 				wake_up(&b->boost_waitq);
 			}
 		}

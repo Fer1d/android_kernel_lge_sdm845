@@ -344,6 +344,17 @@ config LGE_PERF_POLICY_MIN
 	  not change the saved settings. Leave disabled for the original
 	  kernel-only minimum frequency policy.
 
+config LGE_PERF_STATS
+	bool "LG performance request counters"
+	depends on LGE_PERF_CPUFREQ_VOTE
+	help
+	  Expose read-only CPU frequency vote counters and, when input
+	  compatibility is enabled, input boost stage counters. These count
+	  requests, not the time spent at a particular hardware frequency.
+	  Read perf_stats under msm_performance and input_stats under
+	  cpu_input_boost to compare counter changes across a workload.
+	  Disabling this option does not disable the requests themselves.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help
