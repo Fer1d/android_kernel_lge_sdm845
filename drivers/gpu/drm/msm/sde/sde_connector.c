@@ -508,8 +508,10 @@ static int _sde_connector_update_power_locked(struct sde_connector *c_conn)
 		mutex_unlock(&c_conn->lock);
 		rc = set_power(connector, mode, display);
 		mutex_lock(&c_conn->lock);
+		if (rc)
+			return rc;
 	}
-	c_conn->last_panel_power_mode = mode;
+	WRITE_ONCE(c_conn->last_panel_power_mode, mode);
 
 	mutex_unlock(&c_conn->lock);
 	if (mode != SDE_MODE_DPMS_ON)
@@ -570,11 +572,40 @@ static int _sde_connector_update_bl_scale(struct sde_connector *c_conn)
 	return rc;
 }
 
+static void sde_connector_apply_lp(struct sde_connector *c_conn, bool retry)
+{
+	struct drm_connector *connector = &c_conn->base;
+	int previous, requested, rc;
+
+	mutex_lock(&c_conn->lock);
+	if (retry && !c_conn->lp_retry) {
+		mutex_unlock(&c_conn->lock);
+		return;
+	}
+
+	previous = c_conn->lp_mode;
+	requested = sde_connector_get_property(connector->state, CONNECTOR_PROP_LP);
+	c_conn->lp_mode = requested;
+	c_conn->lp_retry = false;
+	rc = _sde_connector_update_power_locked(c_conn);
+	if (rc && c_conn->lp_mode == requested) {
+		c_conn->lp_mode = previous;
+		c_conn->lp_retry = !retry;
+	}
+	mutex_unlock(&c_conn->lock);
+
+	/* A panel transfer failure does not require a CRTC reset. */
+	if (rc)
+		SDE_ERROR("conn %d power update %d failed: %d\n",
+				connector->base.id, requested, rc);
+}
+
 static int _sde_connector_update_dirty_properties(
-				struct drm_connector *connector)
+				struct drm_connector *connector, bool kickoff)
 {
 	struct sde_connector *c_conn;
 	struct sde_connector_state *c_state;
+	bool lp_updated = false;
 	int idx;
 
 	if (!connector) {
@@ -589,11 +620,8 @@ static int _sde_connector_update_dirty_properties(
 					&c_state->property_state)) >= 0) {
 		switch (idx) {
 		case CONNECTOR_PROP_LP:
-			mutex_lock(&c_conn->lock);
-			c_conn->lp_mode = sde_connector_get_property(
-					connector->state, CONNECTOR_PROP_LP);
-			_sde_connector_update_power_locked(c_conn);
-			mutex_unlock(&c_conn->lock);
+			sde_connector_apply_lp(c_conn, false);
+			lp_updated = true;
 			break;
 		case CONNECTOR_PROP_BL_SCALE:
 		case CONNECTOR_PROP_AD_BL_SCALE:
@@ -604,6 +632,9 @@ static int _sde_connector_update_dirty_properties(
 			break;
 		}
 	}
+
+	if (kickoff && !lp_updated && READ_ONCE(c_conn->lp_retry))
+		sde_connector_apply_lp(c_conn, true);
 
 	/*
 	 * Special handling for postproc properties and
@@ -636,7 +667,7 @@ int sde_connector_pre_kickoff(struct drm_connector *connector)
 		return -EINVAL;
 	}
 
-	rc = _sde_connector_update_dirty_properties(connector);
+	rc = _sde_connector_update_dirty_properties(connector, true);
 	if (rc) {
 		SDE_EVT32(connector->base.id, SDE_EVTLOG_ERROR);
 		goto end;
@@ -664,7 +695,7 @@ void sde_connector_helper_bridge_disable(struct drm_connector *connector)
 	if (!connector)
 		return;
 
-	rc = _sde_connector_update_dirty_properties(connector);
+	rc = _sde_connector_update_dirty_properties(connector, false);
 	if (rc) {
 		SDE_ERROR("conn %d final pre kickoff failed %d\n",
 				connector->base.id, rc);
@@ -1197,6 +1228,12 @@ static int sde_connector_atomic_set_property(struct drm_connector *connector,
 	/* connector-specific property handling */
 	idx = msm_property_index(&c_conn->property_info, property);
 	switch (idx) {
+	case CONNECTOR_PROP_LP:
+		/* A previous transfer may have failed with this value cached. */
+		if (val != READ_ONCE(c_conn->last_panel_power_mode))
+			rc = msm_property_set_dirty(&c_conn->property_info,
+					&c_state->property_state, idx);
+		break;
 	case CONNECTOR_PROP_OUT_FB:
 		/* clear old fb, if present */
 		if (c_state->out_fb)
@@ -1429,6 +1466,8 @@ static int sde_connector_dpms(struct drm_connector *connector,
 				     int mode)
 {
 	struct sde_connector *c_conn;
+	int rc, previous;
+
 	if (!connector) {
 		SDE_ERROR("invalid connector\n");
 		return -EINVAL;
@@ -1450,9 +1489,14 @@ static int sde_connector_dpms(struct drm_connector *connector,
 	}
 
 	mutex_lock(&c_conn->lock);
+	previous = c_conn->dpms_mode;
 	c_conn->dpms_mode = mode;
-	_sde_connector_update_power_locked(c_conn);
+	rc = _sde_connector_update_power_locked(c_conn);
+	if (rc && c_conn->dpms_mode == mode)
+		c_conn->dpms_mode = previous;
 	mutex_unlock(&c_conn->lock);
+	if (rc)
+		return rc;
 	/* use helper for boilerplate handling */
 	return drm_atomic_helper_connector_dpms(connector, mode);
 }

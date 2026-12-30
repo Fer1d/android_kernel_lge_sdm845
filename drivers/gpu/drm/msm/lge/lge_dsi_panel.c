@@ -189,59 +189,37 @@ static bool dsi_panel_need_mask(struct dsi_panel *panel)
 	return false;
 }
 
-static void set_aod_area(struct dsi_panel *panel)
+static int set_aod_area(struct dsi_panel *panel)
 {
-	int rc = 0;
-
-	if (!panel) {
-		pr_err("invalid params\n");
-		return;
-	}
-
-	if (panel->lge.ddic_ops && panel->lge.ddic_ops->prepare_aod_area) {
+	if (panel->lge.ddic_ops && panel->lge.ddic_ops->prepare_aod_area)
 		panel->lge.ddic_ops->prepare_aod_area(panel,
 				panel->lge.lge_cmd_sets[LGE_DDIC_DSI_AOD_AREA].cmds,
 				panel->lge.lge_cmd_sets[LGE_DDIC_DSI_AOD_AREA].count);
-	}
 
-	rc = lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_AOD_AREA);
-	if (rc) {
-		pr_err("[%s] failed to send cmd, rc=%d\n",
-				panel->name, rc);
-	}
-
-	return;
+	return lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_AOD_AREA);
 }
 
-static void set_lp(struct dsi_panel *panel, enum lge_panel_lp_state lp_state, enum lge_ddic_dsi_cmd_set_type cmd_set_type)
+static int set_lp(struct dsi_panel *panel, enum lge_panel_lp_state lp_state,
+		enum lge_ddic_dsi_cmd_set_type cmd_set_type)
 {
-	int rc = 0;
+	int rc;
 
-	if (!panel) {
-		pr_err("invalid params\n");
-		return;
-	}
-
-	if (panel->lge.panel_state == lp_state) {
-		pr_debug("already %s state\n", LPNAME[lp_state]);
-		return;
-	}
+	if (panel->lge.panel_state == lp_state)
+		return 0;
 
 	if (!cmd_set_exists(panel, cmd_set_type)) {
 		pr_err("No %s cmd\n", LPNAME[lp_state]);
-		return;
+		return -EINVAL;
 	}
 
 	rc = lge_ddic_dsi_panel_tx_cmd_set(panel, cmd_set_type);
-	if (rc) {
+	if (rc)
 		pr_err("[%s] failed to send %d cmd, rc=%d\n",
 		       panel->name, cmd_set_type, rc);
-	} else {
-		panel->lge.panel_state = lp_state;
+	else
 		pr_info("sent %s cmd\n", LPNAME[lp_state]);
-	}
 
-	return;
+	return rc;
 }
 
 static int dsi_panel_get_current_power_mode(struct dsi_panel *panel)
@@ -366,7 +344,7 @@ bool lge_dsi_panel_is_power_on_ulp(struct dsi_panel *panel)
 	return is_power_on_ulp(last_panel_power_mode);
 }
 
-static enum lge_ddic_dsi_cmd_set_type dsi_panel_select_cmd_type(struct dsi_panel *panel)
+static int dsi_panel_select_cmd_type(struct dsi_panel *panel)
 {
 	int rc;
 	int last_panel_power_mode;
@@ -375,7 +353,7 @@ static enum lge_ddic_dsi_cmd_set_type dsi_panel_select_cmd_type(struct dsi_panel
 	last_panel_power_mode = dsi_panel_get_last_power_mode(panel);
 	if (last_panel_power_mode < 0) {
 		pr_err("fail to get last_panel_pwr_mode\n");
-		goto exit;
+		return last_panel_power_mode;
 	}
 
 	mutex_lock(&panel->lge.pa_changed_lock);
@@ -402,7 +380,6 @@ static enum lge_ddic_dsi_cmd_set_type dsi_panel_select_cmd_type(struct dsi_panel
 	}
 	mutex_unlock(&panel->lge.pa_changed_lock);
 
-exit:
 	pr_info("select_cmd=%d\n", type);
 	return type;
 }
@@ -410,8 +387,8 @@ exit:
 static int dsi_panel_send_lp_cmds(struct dsi_panel *panel,
 				enum lge_ddic_dsi_cmd_set_type cmd_type)
 {
-	int rc = 0;
-	bool need_mask = true;
+	int rc = 0, cleanup_rc;
+	bool need_mask;
 	bool need_prepare = true;
 	char *bist_name;
 	enum lge_panel_lp_state panel_state = LGE_PANEL_STATE_MAX;
@@ -446,78 +423,72 @@ static int dsi_panel_send_lp_cmds(struct dsi_panel *panel,
 	if (cmd_type == LGE_DDIC_DSI_CMD_SET_MAX)
 		goto exit;
 
-	need_mask = dsi_panel_need_mask(panel);
-
-	/* 1. masking */
-	if (is_bist_supported(panel, bist_name) && need_mask &&
-			(panel->lge.ddic_ops && panel->lge.ddic_ops->bist_ctrl)) {
+	need_mask = dsi_panel_need_mask(panel) && is_bist_supported(panel, bist_name) &&
+		panel->lge.ddic_ops && panel->lge.ddic_ops->bist_ctrl;
+	if (need_mask) {
 		mutex_lock(&panel->lge.bist_lock);
-		if (panel->lge.ddic_ops->bist_ctrl(panel, true) < 0)
-			pr_err("fail to control BIST\n");
+		rc = panel->lge.ddic_ops->bist_ctrl(panel, true);
 		mutex_unlock(&panel->lge.bist_lock);
+		if (rc < 0)
+			goto exit;
 	}
 
-	/* 2. send lp command */
 	mutex_lock(&panel->panel_lock);
-
-	/* UNLOCK REGISTER */
-	if (panel->lge.use_ddic_reg_lock)
-		lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_REGISTER_UNLOCK);
-
+	if (panel->lge.use_ddic_reg_lock) {
+		rc = lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_REGISTER_UNLOCK);
+		if (rc)
+			goto relock;
+	}
 
 	if (panel->cur_mode && need_prepare) {
-		set_aod_area(panel);
-
-		if (cmd_type != LGE_DDIC_DSI_AOD_AREA) {
-			if (panel->lge.ddic_ops && panel->lge.ddic_ops->prepare_aod_cmds) {
-				panel->lge.ddic_ops->prepare_aod_cmds(panel,
-						panel->lge.lge_cmd_sets[cmd_type].cmds,
-						panel->lge.lge_cmd_sets[cmd_type].count);
-			}
+		rc = set_aod_area(panel);
+		if (rc)
+			goto relock;
+		if (cmd_type != LGE_DDIC_DSI_AOD_AREA && panel->lge.ddic_ops &&
+		    panel->lge.ddic_ops->prepare_aod_cmds) {
+			rc = panel->lge.ddic_ops->prepare_aod_cmds(panel,
+					panel->lge.lge_cmd_sets[cmd_type].cmds,
+					panel->lge.lge_cmd_sets[cmd_type].count);
+			if (rc < 0)
+				goto relock;
 		}
 	}
+	if (cmd_type != LGE_DDIC_DSI_AOD_AREA)
+		rc = set_lp(panel, panel_state, cmd_type);
 
-	if(cmd_type != LGE_DDIC_DSI_AOD_AREA)
-		set_lp(panel, panel_state, cmd_type);
-
-	/* LOCK REGISTER */
-	if (panel->lge.use_ddic_reg_lock)
-		lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_REGISTER_LOCK);
-
+relock:
+	/* Restore the register lock and mask even on a failed transfer. */
+	if (panel->lge.use_ddic_reg_lock) {
+		cleanup_rc = lge_ddic_dsi_panel_tx_cmd_set(panel, LGE_DDIC_DSI_REGISTER_LOCK);
+		if (!rc)
+			rc = cleanup_rc;
+	}
 	mutex_unlock(&panel->panel_lock);
 
-	/* 3. update pps */
-	if (panel->lge.update_pps_in_lp) {
-		if (panel->lge.ddic_ops && panel->lge.ddic_ops->set_pps_cmds) {
+	if (!rc && panel->lge.update_pps_in_lp) {
+		if (panel->lge.ddic_ops && panel->lge.ddic_ops->set_pps_cmds)
 			rc = panel->lge.ddic_ops->set_pps_cmds(panel, cmd_type);
-			if (rc) {
-				pr_warn("WARNING: fail to update pps info\n");
-			}
-		}
-
-		rc = dsi_panel_update_pps(panel);
-		if (rc)
-			pr_err("fail to send pps\n");
-
+		if (!rc)
+			rc = dsi_panel_update_pps(panel);
 		if (panel->lge.ddic_ops && panel->lge.ddic_ops->unset_pps_cmds) {
-			rc = panel->lge.ddic_ops->unset_pps_cmds(panel, cmd_type);
-			if (rc) {
-				pr_warn("WARNING: fail to unset pps info\n");
-			}
+			cleanup_rc = panel->lge.ddic_ops->unset_pps_cmds(panel, cmd_type);
+			if (!rc)
+				rc = cleanup_rc;
 		}
 	}
 
-	/* 4. un-masking */
-	if ((is_bist_supported(panel, bist_name)) && need_mask &&
-			(panel->lge.ddic_ops && panel->lge.ddic_ops->bist_ctrl)) {
+	if (need_mask) {
 		mutex_lock(&panel->lge.bist_lock);
-		if (panel->lge.ddic_ops->bist_ctrl(panel, false) < 0)
-			pr_err("fail to control BIST\n");
+		cleanup_rc = panel->lge.ddic_ops->bist_ctrl(panel, false);
 		mutex_unlock(&panel->lge.bist_lock);
+		if (!rc && cleanup_rc < 0)
+			rc = cleanup_rc;
 	}
 
-	panel->lge.partial_area_vertical_changed = false;
-	panel->lge.partial_area_height_changed = false;
+	if (!rc) {
+		panel->lge.partial_area_vertical_changed = false;
+		panel->lge.partial_area_height_changed = false;
+	}
 exit:
 	mutex_unlock(&panel->lge.pa_changed_lock);
 
@@ -529,6 +500,8 @@ static int dsi_panel_update_lp_state(struct dsi_panel *panel, enum lge_panel_lp_
 	if (!panel)
 		return -EINVAL;
 
+	/* SW49410 can use an LP2 command for a logical LP1 request. */
+	panel->lge.panel_state = new;
 	panel->lge.lp_state = new;
 	return 0;
 }
@@ -537,27 +510,27 @@ static int dsi_panel_update_lp_state(struct dsi_panel *panel, enum lge_panel_lp_
 int dsi_panel_set_lp2(struct dsi_panel *panel)
 {
 	int rc;
-	enum lge_ddic_dsi_cmd_set_type cmd_type;
+	int cmd_type;
 
 	if (!panel)
 		return -EINVAL;
 
 	cmd_type = dsi_panel_select_cmd_type(panel);
+	if (cmd_type < 0)
+		return cmd_type;
 
 	rc = dsi_panel_send_lp_cmds(panel, cmd_type);
-	if (rc < 0) {
-		pr_err("fail to send lp command\n");
+	if (rc) {
+		pr_err("fail to send lp command: %d\n", rc);
+		return rc;
 	}
-
-	if ((cmd_type == LGE_DDIC_DSI_CMD_SET_MAX) || (cmd_type == LGE_DDIC_DSI_AOD_AREA))
-		panel->lge.panel_state = LGE_PANEL_LP2;
 
 	rc = dsi_panel_update_lp_state(panel, LGE_PANEL_LP2);
 	if (rc < 0) {
 		pr_err("fail to update lp state\n");
 	} else {
 		lge_panel_notifier_call_chain(LGE_PANEL_EVENT_BLANK,
-				0, LGE_PANEL_STATE_LP2); /* U2_UNBLANK; DOZE */
+				0, LGE_PANEL_STATE_LP2); /* DOZE_SUSPEND */
 	}
 
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_DIMMING_BOOT_SUPPORT)
@@ -570,27 +543,27 @@ int dsi_panel_set_lp2(struct dsi_panel *panel)
 int dsi_panel_set_lp1(struct dsi_panel *panel)
 {
 	int rc;
-	enum lge_ddic_dsi_cmd_set_type cmd_type;
+	int cmd_type;
 
 	if (!panel)
 		return -EINVAL;
 
 	cmd_type = dsi_panel_select_cmd_type(panel);
+	if (cmd_type < 0)
+		return cmd_type;
 
 	rc = dsi_panel_send_lp_cmds(panel, cmd_type);
-	if (rc < 0) {
-		pr_err("fail to send lp command\n");
+	if (rc) {
+		pr_err("fail to send lp command: %d\n", rc);
+		return rc;
 	}
-
-	if ((cmd_type == LGE_DDIC_DSI_CMD_SET_MAX) || (cmd_type == LGE_DDIC_DSI_AOD_AREA))
-		panel->lge.panel_state = LGE_PANEL_LP1;
 
 	rc = dsi_panel_update_lp_state(panel, LGE_PANEL_LP1);
 	if (rc < 0) {
 		pr_err("update lp state\n");
 	} else {
 		lge_panel_notifier_call_chain(LGE_PANEL_EVENT_BLANK,
-				0, LGE_PANEL_STATE_LP1); /* U2_BLANK; DOZE_SUSPEND */
+				0, LGE_PANEL_STATE_LP1); /* DOZE */
 	}
 #if IS_ENABLED(CONFIG_LGE_DISPLAY_DIMMING_BOOT_SUPPORT)
 	lge_set_blank_called();
@@ -602,39 +575,34 @@ int dsi_panel_set_lp1(struct dsi_panel *panel)
 int dsi_panel_set_nolp(struct dsi_panel *panel)
 {
 	int rc;
-	struct dsi_display *display = NULL;
-	struct sde_connector *conn = NULL;
 	int lp_mode, last_panel_power_mode;
 
-	if (!panel)
-		return -EINVAL;
-
-	display = container_of(panel->host, struct dsi_display, host);
-	conn = to_sde_connector(display->drm_conn);
-	lp_mode = conn->lp_mode;
-	last_panel_power_mode = conn->last_panel_power_mode;
+	lp_mode = dsi_panel_get_current_power_mode(panel);
+	if (lp_mode < 0)
+		return lp_mode;
+	last_panel_power_mode = dsi_panel_get_last_power_mode(panel);
+	if (last_panel_power_mode < 0)
+		return last_panel_power_mode;
 
 	if (lp_mode == SDE_MODE_DPMS_ON && last_panel_power_mode == SDE_MODE_DPMS_OFF) {
-		panel->lge.panel_state = LGE_PANEL_NOLP;
 		rc = dsi_panel_update_lp_state(panel, LGE_PANEL_NOLP);
 		pr_info("going to on from off\n");
 		goto mode_set;
 	} else if (lp_mode == SDE_MODE_DPMS_OFF) {
-		panel->lge.panel_state = LGE_PANEL_OFF;
 		rc = dsi_panel_update_lp_state(panel, LGE_PANEL_OFF);
 		pr_info("going to off\n");
-		return 0;
+		return rc;
 	}
 
 	rc = dsi_panel_send_lp_cmds(panel, LGE_DDIC_DSI_SET_NOLP);
-	if (rc < 0) {
-		pr_err("fail to send lp command\n");
+	if (rc) {
+		pr_err("fail to send lp command: %d\n", rc);
+		return rc;
 	}
 
 	rc = dsi_panel_update_lp_state(panel, LGE_PANEL_NOLP);
-	if (rc < 0) {
-		pr_err("fail to update lp state\n");
-	}
+	if (rc)
+		return rc;
 
 	lge_panel_notifier_call_chain(LGE_PANEL_EVENT_BLANK, 0, LGE_PANEL_STATE_UNBLANK); // U3, UNBLANK
 
@@ -1133,7 +1101,7 @@ int dsi_panel_post_enable(struct dsi_panel *panel)
 error:
 	mutex_unlock(&panel->panel_lock);
 
-	if (panel->lge.lp_state == LGE_PANEL_NOLP)
+	if (!rc && panel->lge.lp_state == LGE_PANEL_NOLP)
 		lge_panel_notifier_call_chain(LGE_PANEL_EVENT_BLANK, 0, LGE_PANEL_STATE_UNBLANK); // U3, UNBLANK
 
 	return rc;
