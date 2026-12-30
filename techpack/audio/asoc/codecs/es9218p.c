@@ -444,6 +444,9 @@ static const char *power_state[] = {
 };
 
 static unsigned int es9218_start = 0;
+/* Protected by power_lock, including while the worker waits for it. */
+static bool hifi_start_pending;
+static int mode_changed;
 static unsigned int es9218_power_state = ESS_PS_CLOSE;
 static unsigned int es9218_is_amp_on = 0;
 static unsigned int es9218_bps = 16;
@@ -2443,6 +2446,7 @@ static int __es9218_sabre_headphone_on(void)
 #endif
         // guanrantee engough time to check impedance of headphone before entering to hifi mode, which means
         // that es9218p_sabre_bypass2hifi() is invoked after some delay like 250ms.
+        hifi_start_pending = true;
         schedule_delayed_work(&g_es9218_priv->hifi_in_standby_work, msecs_to_jiffies(250));
         pr_info("%s(): end calling es9218p_sabre_bypass2hifi() after 250ms \n", __func__);
         return 1;
@@ -2456,17 +2460,20 @@ static int __es9218_sabre_headphone_on(void)
     return 0;
 }
 
-/*
- *  Power down when headphone is plugged out. This state is the same as system power-up state.
- */
+/* Do not wait for a worker which also takes power_lock. */
+static void es9218_cancel_hifi_start(void)
+{
+    hifi_start_pending = false;
+    cancel_delayed_work(&g_es9218_priv->hifi_in_standby_work);
+}
+
 static int __es9218_sabre_headphone_off(void)
 {
+    es9218_cancel_hifi_start();
     if ( es9218_power_state == ESS_PS_CLOSE) {
         pr_err("%s() : invalid state = %s\n", __func__, power_state[es9218_power_state]);
         return 0;
     }
-
-    cancel_delayed_work(&g_es9218_priv->hifi_in_standby_work);
 
     if (es9218_power_state >= ESS_PS_HIFI) {
         es9218p_sabre_hifi2lpb(); // if power state indicates chip is in HiFi mode, move to Low Power Bypass
@@ -2689,46 +2696,56 @@ static int es9218p_configure_pcm(void)
     return es9218p_set_volume_rate(es9218_rate, ESS_MODE_PCM);
 }
 
+static int es9218p_apply_hw_params(void)
+{
+    int ret;
+
+    if (g_dop_flag == 0) {
+        ret = es9218p_configure_pcm();
+#ifdef ENABLE_DOP_AUTO_MUTE
+        if (!ret)
+            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_04, 0x00);
+        if (!ret)
+            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_02, 0x34);
+#endif
+    } else if (g_dop_flag > 0) {
+        ret = es9218p_set_bit_width(g_dop_flag, ESS_MODE_DoP);
+    } else {
+        ret = -EINVAL;
+    }
+
+    if (!ret) {
+        prev_dop_flag = g_dop_flag;
+        mode_changed = 0;
+    }
+    return ret;
+}
+
 static void es9218_sabre_hifi_in_standby_work(struct work_struct *work)
 {
     int ret;
 
     mutex_lock(&g_es9218_priv->power_lock);
-    /* Cancellation under power_lock cannot wait on this same lock. */
+    /* A newer startup may have rearmed the delay while we waited. */
     if (delayed_work_pending(&g_es9218_priv->hifi_in_standby_work) ||
-        es9218_power_state != ESS_PS_BYPASS || !es9218_is_amp_on) {
-        mutex_unlock(&g_es9218_priv->power_lock);
-        return;
+        !hifi_start_pending)
+        goto out;
+
+    hifi_start_pending = false;
+    if (!es9218_start || !es9218_is_amp_on || es9218_power_state != ESS_PS_BYPASS)
+        goto out;
+    if (es9218p_sabre_bypass2hifi() < 0)
+        goto out;
+
+    ret = es9218p_apply_hw_params();
+    if (ret < 0) {
+        pr_err("%s: delayed setup failed: %d\n", __func__, ret);
+        es9218p_sabre_hifi2lpb();
+        es9218_is_amp_on = 0;
+        call_common_init_registers = 1;
     }
-    pr_info("%s() enter - go to hifi mode from standy mode status:%s, bps : %d , rate : %d\n",
-    __func__,
-    power_state[es9218_power_state],
-    es9218_bps,
-    es9218_rate);
-
-    if (es9218p_sabre_bypass2hifi() < 0) {
-        mutex_unlock(&g_es9218_priv->power_lock);
-        return;
-    }
-
-    if( g_dop_flag == 0 ) { // PCM
-        ret = es9218p_configure_pcm();
-        if (ret < 0)
-            pr_err("%s: PCM setup failed: %d\n", __func__, ret);
-    } else if (g_dop_flag > 0){ // DoP
-        // set bit width to ESS
-        es9218p_set_bit_width(g_dop_flag, ESS_MODE_DoP);
-
-        // DoP has teardown mode in AudioFWK, so shutdown() is already invoked.
-        // workaournd - forced change mode to idle in DoP mode
-        es9218_sabre_audio_idle();
-        pr_info("%s() force change a mode status:%s\n", __func__, power_state[es9218_power_state]);
-
-    }
-
-    pr_info("%s() exit - go to hifi mode from standy mode status:%s\n", __func__, power_state[es9218_power_state]);
+out:
     mutex_unlock(&g_es9218_priv->power_lock);
-    return;
 }
 
 static void es9218_sabre_sleep_work (struct work_struct *work)
@@ -3287,27 +3304,21 @@ static int es9218_dop_get(struct snd_kcontrol *kcontrol,
     return 0;
 }
 
-static int mode_changed = 0;
 static int es9218_dop_put(struct snd_kcontrol *kcontrol,
         struct snd_ctl_elem_value *ucontrol)
 {
-    /* g_dop_flag is for checking a format.
-      0   : PCM format
-      64  : DoP format(DSD64)
-      128 : DoP format(DSD128)
-    */
+    long format = ucontrol->value.integer.value[0];
 
-    prev_dop_flag = g_dop_flag; // stored a prevoius format
+    /* PCM, DoP64 and DoP128 are the only supported formats. */
+    if (format != 0 && format != 64 && format != 128)
+        return -EINVAL;
 
-    g_dop_flag = (int)ucontrol->value.integer.value[0];
-    pr_debug("%s() dop_enable:%d, state:%d\n", __func__, g_dop_flag, es9218_power_state);
-    if( !(g_dop_flag == 0 || g_dop_flag == 64 || g_dop_flag == 128 ) ) {
-        pr_err("%s() dop_enable error:%d. invalid arg.\n", __func__, g_dop_flag);
-    }
-
-    if( prev_dop_flag != g_dop_flag )
+    mutex_lock(&g_es9218_priv->power_lock);
+    if (g_dop_flag != format) {
+        g_dop_flag = format;
         mode_changed = 1;
-
+    }
+    mutex_unlock(&g_es9218_priv->power_lock);
     return 0;
 }
 #ifdef ES9219C
@@ -3658,6 +3669,7 @@ static int es9218_sabre_wcdon2bypass_put(struct snd_kcontrol *kcontrol,
             pr_info("%s() : state = %s : don't change\n", __func__, power_state[es9218_power_state]);
         }
     } else {
+        es9218_cancel_hifi_start();
         if ( es9218_power_state > ESS_PS_BYPASS ) {
     //  if ( es9218_power_state == ESS_PS_IDLE ) {
             pr_info("%s() : state = %s : WCD On State HiFi -> ByPass !!\n", __func__, power_state[es9218_power_state]);
@@ -4082,22 +4094,11 @@ static int es9218_pcm_hw_params(struct snd_pcm_substream *substream,
     es9218_bps = params_width(params);
     es9218_rate = params_rate(params);
 
-    if (g_dop_flag == 0) {
-        ret = es9218p_configure_pcm();
-#ifdef ENABLE_DOP_AUTO_MUTE
-        if (!ret)
-            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_04, 0x00);
-        if (!ret)
-            ret = es9218_write_reg(g_es9218_priv->i2c_client, ES9218P_REG_02, 0x34);
-#endif
-    } else if (g_dop_flag > 0) {
-        ret = es9218p_set_bit_width(g_dop_flag, ESS_MODE_DoP);
-    } else {
-        ret = -EINVAL;
-    }
-
-    if (!ret)
-        mode_changed = 0;
+    /* RESET is still low during the impedance measurement window. */
+    if (hifi_start_pending && es9218_power_state == ESS_PS_BYPASS)
+        ret = 0;
+    else
+        ret = es9218p_apply_hw_params();
     mutex_unlock(&g_es9218_priv->power_lock);
     return ret;
 }
@@ -4238,7 +4239,11 @@ static void es9218_shutdown(struct snd_pcm_substream *substream,
 
     dev_info(codec->dev, "%s(): entry\n", __func__);
 
-    es9218_sabre_audio_idle();
+    es9218_cancel_hifi_start();
+    if (es9218_power_state == ESS_PS_HIFI)
+        es9218_sabre_audio_idle();
+    else if (es9218_power_state == ESS_PS_BYPASS)
+        es9218_is_amp_on = 0;
 
 #if defined(CONFIG_ARCH_SM8150)
     req.type = PM_QOS_REQ_AFFINE_CORES;
