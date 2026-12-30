@@ -496,6 +496,34 @@ truncate_out:
 	return 0;
 }
 
+static int f2fs_reserve_new_block_retry(struct dnode_of_data *dn)
+{
+#ifdef CONFIG_F2FS_FAULT_INJECTION
+	struct f2fs_sb_info *sbi = F2FS_I_SB(dn->inode);
+	struct f2fs_fault_info *ffi = &F2FS_OPTION(sbi).fault_info;
+	bool retried_enospc = false;
+#endif
+	int attempts = 8;
+	int err;
+
+	for (;;) {
+		err = f2fs_reserve_new_block(dn);
+		if (!err || !--attempts)
+			return err;
+#ifdef CONFIG_F2FS_FAULT_INJECTION
+		/* FAULT_BLOCK also returns -ENOSPC; rate 1 always fails. */
+		if (err == -ENOSPC && !retried_enospc && ffi->inject_rate > 1 &&
+		    IS_FAULT_SET(ffi, FAULT_BLOCK)) {
+			retried_enospc = true;
+			continue;
+		}
+#endif
+		if (err != -ENOMEM && err != -EAGAIN)
+			return err;
+		congestion_wait(BLK_RW_ASYNC, HZ/50);
+	}
+}
+
 static int do_recover_data(struct f2fs_sb_info *sbi, struct inode *inode,
 					struct page *page)
 {
@@ -588,7 +616,9 @@ retry_dn:
 		 */
 		if (dest == NEW_ADDR) {
 			f2fs_truncate_data_blocks_range(&dn, 1);
-			f2fs_reserve_new_block(&dn);
+			err = f2fs_reserve_new_block_retry(&dn);
+			if (err)
+				goto err;
 			continue;
 		}
 
@@ -596,12 +626,7 @@ retry_dn:
 		if (f2fs_is_valid_blkaddr(sbi, dest, META_POR)) {
 
 			if (src == NULL_ADDR) {
-				err = f2fs_reserve_new_block(&dn);
-				while (err &&
-				       IS_ENABLED(CONFIG_F2FS_FAULT_INJECTION))
-					err = f2fs_reserve_new_block(&dn);
-				/* We should not get -ENOSPC */
-				f2fs_bug_on(sbi, err);
+				err = f2fs_reserve_new_block_retry(&dn);
 				if (err)
 					goto err;
 			}
