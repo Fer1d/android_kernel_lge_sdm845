@@ -656,6 +656,14 @@ LD		:= $(LDGOLD)
 LDFLAGS		+= -plugin LLVMgold.so
 else
 LDFLAGS += --threads=6
+ifdef CONFIG_THINLTO
+# Keep the cache local to this output tree. An empty policy opts out.
+THINLTO_CACHE_POLICY ?= cache_size=10%:cache_size_bytes=2g:prune_after=168h
+ifneq ($(strip $(THINLTO_CACHE_POLICY)),)
+LDFLAGS += --thinlto-cache-dir=$(abspath $(objtree)/.thinlto-cache) \
+	   --thinlto-cache-policy=$(THINLTO_CACHE_POLICY)
+endif
+endif
 endif
 # use llvm-ar for building symbol tables from IR files, and llvm-dis instead
 # of objdump for processing symbol versions and exports
@@ -1447,7 +1455,7 @@ endif # CONFIG_MODULES
 # make distclean Remove editor backup files, patch leftover files and the like
 
 # Directories & files removed with 'make clean'
-CLEAN_DIRS  += $(MODVERDIR)
+CLEAN_DIRS  += $(MODVERDIR) .thinlto-cache
 
 # Directories & files removed with 'make mrproper'
 MRPROPER_DIRS  += include/config usr/include include/generated          \
