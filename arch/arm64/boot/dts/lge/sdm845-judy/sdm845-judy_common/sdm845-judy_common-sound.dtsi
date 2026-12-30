@@ -17,7 +17,11 @@
 };
 */
 &audio_apr {
+#ifdef JUDY_USE_BASE_SND_934X
+	sound-tavil {
+#else
 	snd_934x: sound-tavil {
+#endif
 		compatible = "qcom,sdm845-asoc-snd-tavil";
 		qcom,model = "sdm845-tavil-snd-card";
 		qcom,ext-disp-audio-rx;

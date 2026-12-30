@@ -10,5 +10,8 @@
  * GNU General Public License for more details.
  */
 
+/* Resolve the first &snd_934x fragment against the SDM845 base DTB. */
+#define JUDY_USE_BASE_SND_934X
 #include "../sdm845-judy_common/sdm845-judy_common-sound.dtsi"
+#undef JUDY_USE_BASE_SND_934X
 #include "../sdm845-judy_common/sdm845-judy_common-sound_es9218p.dtsi"
