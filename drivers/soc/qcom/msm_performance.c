@@ -32,7 +32,9 @@ struct cpu_status {
 	unsigned int min;
 	unsigned int max;
 };
-static DEFINE_PER_CPU(struct cpu_status, cpu_stats);
+static DEFINE_PER_CPU(struct cpu_status, cpu_stats) = { .max = UINT_MAX };
+static DEFINE_SPINLOCK(vote_lock);
+static bool votes_ready;
 
 struct events {
 	spinlock_t cpu_hotplug_lock;
@@ -43,71 +45,115 @@ static struct events events_group;
 static struct task_struct *events_notify_thread;
 
 /**************************sysfs start********************************/
-/*
- * Userspace sends cpu#:min_freq_value to vote for min_freq_value as the new
- * scaling_min. To withdraw its vote it needs to enter cpu#:0
- */
-static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
+/* Validate the entire CPU:kHz list before publishing any votes. */
+static int parse_votes(char *buf, unsigned int *votes, cpumask_t *mask)
 {
-#if 0
-	int i, j, ntokens = 0;
-	unsigned int val, cpu;
-	const char *cp = buf;
-	struct cpu_status *i_cpu_stats;
-	struct cpufreq_policy policy;
-	cpumask_var_t limit_mask;
+	char *token, *id;
+	unsigned int cpu;
+
+	cpumask_clear(mask);
+	while ((token = strsep(&buf, " \t\n"))) {
+		if (!*token)
+			continue;
+		id = strsep(&token, ":");
+		if (!token || kstrtouint(id, 10, &cpu) ||
+		    cpu >= nr_cpu_ids || !cpu_present(cpu) ||
+		    kstrtouint(token, 10, &votes[cpu]))
+			return -EINVAL;
+		cpumask_set_cpu(cpu, mask);
+	}
+
+	return cpumask_empty(mask) ? -EINVAL : 0;
+}
+
+/* A vote from an offline sibling still applies to its shared policy. */
+static int refresh_policies(const cpumask_t *mask)
+{
+	struct cpufreq_policy *policy;
+	cpumask_t pending;
+	unsigned int cpu;
+	int ret = 0;
+
+	cpumask_copy(&pending, mask);
+	for_each_online_cpu(cpu) {
+		if (cpumask_empty(&pending))
+			break;
+		policy = cpufreq_cpu_get(cpu);
+		if (!policy)
+			continue;
+		if (cpumask_intersects(&pending, policy->related_cpus)) {
+			int err;
+
+			cpumask_andnot(&pending, &pending, policy->related_cpus);
+			err = cpufreq_update_policy(cpu);
+			if (err && !ret)
+				ret = err;
+		}
+		cpufreq_cpu_put(policy);
+	}
+	return ret;
+}
+
+/* Parameter writes are serialized; the notifier can run concurrently. */
+static void swap_votes(const cpumask_t *mask, unsigned int *votes, bool floor)
+{
+	unsigned int cpu;
+
+	spin_lock(&vote_lock);
+	for_each_cpu(cpu, mask) {
+		struct cpu_status *st = &per_cpu(cpu_stats, cpu);
+
+		if (floor)
+			swap(st->min, votes[cpu]);
+		else
+			swap(st->max, votes[cpu]);
+	}
+	spin_unlock(&vote_lock);
+}
+
+static int set_cpu_freq(const char *buf, bool floor)
+{
+	unsigned int *votes;
+	cpumask_t mask;
+	char *list;
 	int ret;
 
-	while ((cp = strpbrk(cp + 1, " :")))
-		ntokens++;
-
-	/* CPU:value pair */
-	if (!(ntokens % 2))
+	if (!IS_ENABLED(CONFIG_LGE_PERF_CPUFREQ_VOTE))
+		return 0;
+	if (!READ_ONCE(votes_ready))
+		return -EAGAIN;
+	if (!buf)
 		return -EINVAL;
 
-	cp = buf;
-	cpumask_clear(limit_mask);
-	for (i = 0; i < ntokens; i += 2) {
-		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
-			return -EINVAL;
-		if (cpu > (num_present_cpus() - 1))
-			return -EINVAL;
-
-		i_cpu_stats = &per_cpu(cpu_stats, cpu);
-
-		i_cpu_stats->min = val;
-		cpumask_set_cpu(cpu, limit_mask);
-
-		cp = strnchr(cp, strlen(cp), ' ');
-		cp++;
+	votes = kcalloc(nr_cpu_ids, sizeof(*votes), GFP_KERNEL);
+	if (!votes)
+		return -ENOMEM;
+	list = kstrdup(buf, GFP_KERNEL);
+	if (!list) {
+		kfree(votes);
+		return -ENOMEM;
 	}
-
-	/*
-	 * Since on synchronous systems policy is shared amongst multiple
-	 * CPUs only one CPU needs to be updated for the limit to be
-	 * reflected for the entire cluster. We can avoid updating the policy
-	 * of other CPUs in the cluster once it is done for at least one CPU
-	 * in the cluster
-	 */
-	get_online_cpus();
-	for_each_cpu(i, limit_mask) {
-		i_cpu_stats = &per_cpu(cpu_stats, i);
-
-		if (cpufreq_get_policy(&policy, i))
-			continue;
-
-		if (cpu_online(i) && (policy.min != i_cpu_stats->min)) {
-			ret = cpufreq_update_policy(i);
-			if (ret)
-				continue;
+	ret = parse_votes(list, votes, &mask);
+	kfree(list);
+	if (!ret) {
+		get_online_cpus();
+		swap_votes(&mask, votes, floor);
+		ret = refresh_policies(&mask);
+		if (ret) {
+			/* Undo a partial update across clock domains. */
+			swap_votes(&mask, votes, floor);
+			refresh_policies(&mask);
 		}
-		for_each_cpu(j, policy.related_cpus)
-			cpumask_clear_cpu(j, limit_mask);
+		put_online_cpus();
 	}
-	put_online_cpus();
-#endif
+	kfree(votes);
+	return ret;
+}
 
-	return 0;
+/* CPU:0 withdraws a minimum frequency vote. */
+static int set_cpu_min_freq(const char *buf, const struct kernel_param *kp)
+{
+	return set_cpu_freq(buf, true);
 }
 
 static int get_cpu_min_freq(char *buf, const struct kernel_param *kp)
@@ -128,63 +174,10 @@ static const struct kernel_param_ops param_ops_cpu_min_freq = {
 };
 module_param_cb(cpu_min_freq, &param_ops_cpu_min_freq, NULL, 0644);
 
-/*
- * Userspace sends cpu#:max_freq_value to vote for max_freq_value as the new
- * scaling_max. To withdraw its vote it needs to enter cpu#:UINT_MAX
- */
+/* CPU:UINT_MAX withdraws a maximum frequency vote. */
 static int set_cpu_max_freq(const char *buf, const struct kernel_param *kp)
 {
-#if 0
-	int i, j, ntokens = 0;
-	unsigned int val, cpu;
-	const char *cp = buf;
-	struct cpu_status *i_cpu_stats;
-	struct cpufreq_policy policy;
-	cpumask_var_t limit_mask;
-	int ret;
-
-	while ((cp = strpbrk(cp + 1, " :")))
-		ntokens++;
-
-	/* CPU:value pair */
-	if (!(ntokens % 2))
-		return -EINVAL;
-
-	cp = buf;
-	cpumask_clear(limit_mask);
-	for (i = 0; i < ntokens; i += 2) {
-		if (sscanf(cp, "%u:%u", &cpu, &val) != 2)
-			return -EINVAL;
-		if (cpu > (num_present_cpus() - 1))
-			return -EINVAL;
-
-		i_cpu_stats = &per_cpu(cpu_stats, cpu);
-
-		i_cpu_stats->max = val;
-		cpumask_set_cpu(cpu, limit_mask);
-
-		cp = strnchr(cp, strlen(cp), ' ');
-		cp++;
-	}
-
-	get_online_cpus();
-	for_each_cpu(i, limit_mask) {
-		i_cpu_stats = &per_cpu(cpu_stats, i);
-		if (cpufreq_get_policy(&policy, i))
-			continue;
-
-		if (cpu_online(i) && (policy.max != i_cpu_stats->max)) {
-			ret = cpufreq_update_policy(i);
-			if (ret)
-				continue;
-		}
-		for_each_cpu(j, policy.related_cpus)
-			cpumask_clear_cpu(j, limit_mask);
-	}
-	put_online_cpus();
-#endif
-
-	return 0;
+	return set_cpu_freq(buf, false);
 }
 
 static int get_cpu_max_freq(char *buf, const struct kernel_param *kp)
@@ -234,23 +227,37 @@ static int perf_adjust_notify(struct notifier_block *nb, unsigned long val,
 							void *data)
 {
 	struct cpufreq_policy *policy = data;
-	unsigned int cpu = policy->cpu;
-	struct cpu_status *cpu_st = &per_cpu(cpu_stats, cpu);
-	unsigned int min = cpu_st->min, max = cpu_st->max;
-
+	struct cpufreq_frequency_table *entry;
+	unsigned int cpu, floor = 0, cap = UINT_MAX, ceiling = 0;
 
 	if (val != CPUFREQ_ADJUST)
 		return NOTIFY_OK;
 
-	pr_debug("msm_perf: CPU%u policy before: %u:%u kHz\n", cpu,
-						policy->min, policy->max);
-	pr_debug("msm_perf: CPU%u seting min:max %u:%u kHz\n", cpu, min, max);
+	spin_lock(&vote_lock);
+	for_each_cpu(cpu, policy->related_cpus) {
+		struct cpu_status *st = &per_cpu(cpu_stats, cpu);
 
-	cpufreq_verify_within_limits(policy, min, max);
+		floor = max(floor, st->min);
+		cap = min(cap, st->max);
+	}
+	spin_unlock(&vote_lock);
+	if (!floor && cap == UINT_MAX)
+		return NOTIFY_OK;
 
-	pr_debug("msm_perf: CPU%u policy after: %u:%u kHz\n", cpu,
-						policy->min, policy->max);
+	/* Keep at least one valid OPP so table verification cannot raise max. */
+	cap = min(policy->max, max(cap, policy->cpuinfo.min_freq));
+	if (policy->freq_table) {
+		cpufreq_for_each_valid_entry(entry, policy->freq_table) {
+			if (entry->frequency <= cap)
+				ceiling = max(ceiling, entry->frequency);
+		}
+		if (ceiling)
+			cap = ceiling;
+	}
 
+	/* Input boost has already supplied its floor. The tighter cap wins. */
+	policy->max = cap;
+	policy->min = min(max(policy->min, floor), cap);
 	return NOTIFY_OK;
 }
 
@@ -342,13 +349,16 @@ static int init_events_group(void)
 
 static int __init msm_performance_init(void)
 {
-	unsigned int cpu;
 	int rc;
 
-	cpufreq_register_notifier(&perf_cpufreq_nb, CPUFREQ_POLICY_NOTIFIER);
-
-	for_each_present_cpu(cpu)
-		per_cpu(cpu_stats, cpu).max = UINT_MAX;
+	if (IS_ENABLED(CONFIG_LGE_PERF_CPUFREQ_VOTE)) {
+		rc = cpufreq_register_notifier(&perf_cpufreq_nb,
+					       CPUFREQ_POLICY_NOTIFIER);
+		if (rc)
+			pr_err("msm_perf: cannot register frequency votes: %d\n", rc);
+		else
+			WRITE_ONCE(votes_ready, true);
+	}
 
 	rc = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE,
 		"msm_performance_cpu_hotplug",

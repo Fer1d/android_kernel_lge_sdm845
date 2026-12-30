@@ -311,6 +311,16 @@ config LGE_PM_GBM
 	  Provide LG VFPS and screen blank notifications for gbmd without
 	  enabling the separate Triton CPU and FBCN policies.
 
+config LGE_PERF_CPUFREQ_VOTE
+	bool "LG Perf HAL CPU frequency votes"
+	depends on MACH_LGE && ARCH_SDM845 && MSM_PERFORMANCE && CPU_FREQ
+	default n
+	help
+	  Honor cpu_min_freq and cpu_max_freq requests from the stock Perf
+	  HAL through msm_performance. Combine votes from all CPUs sharing
+	  a policy without raising its maximum frequency. If disabled, the
+	  two parameters remain visible but writes have no effect.
+
 config LGE_PM_PRM
 	tristate "Support LGE Power resource manager"
 	help
