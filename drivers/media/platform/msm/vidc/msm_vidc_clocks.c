@@ -137,6 +137,9 @@ static int fill_dynamic_stats(struct msm_vidc_inst *inst,
 	mutex_unlock(&inst->reconbufs.lock);
 
 	mutex_lock(&inst->input_crs.lock);
+	/* No samples: let the governor use the format-specific fallback. */
+	if (list_empty(&inst->input_crs.list))
+		min_input_cr = MSM_VIDC_MIN_UBWC_COMPRESSION_RATIO;
 	list_for_each_entry_safe(temp, next, &inst->input_crs.list, list) {
 		min_input_cr = min(min_input_cr, temp->input_cr);
 		max_input_cr = max(max_input_cr, temp->input_cr);
@@ -180,7 +183,6 @@ int msm_comm_vote_bus(struct msm_vidc_core *core)
 	struct hfi_device *hdev;
 	struct msm_vidc_inst *inst = NULL;
 	struct vidc_bus_vote_data *vote_data = NULL;
-	bool is_turbo = false;
 
 	if (!core || !core->device) {
 		dprintk(VIDC_ERR, "%s Invalid args: %pK\n", __func__, core);
@@ -206,6 +208,7 @@ int msm_comm_vote_bus(struct msm_vidc_core *core)
 	list_for_each_entry(inst, &core->instances, list) {
 		int codec = 0;
 		struct msm_vidc_buffer *temp, *next;
+		bool is_turbo = false;
 		u32 filled_len = 0;
 		u32 device_addr = 0;
 
@@ -721,6 +724,9 @@ static int msm_vidc_set_clocks(struct msm_vidc_core *core)
 
 	mutex_lock(&core->lock);
 	list_for_each_entry(temp, &core->instances, list) {
+		/* Streamoff can release resources long before the file closes. */
+		if (temp->state >= MSM_VIDC_RELEASE_RESOURCES_DONE)
+			continue;
 
 		if (temp->clk_data.core_id == VIDC_CORE_ID_1)
 			freq_core_1 += temp->clk_data.min_freq;

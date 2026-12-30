@@ -745,7 +745,7 @@ static unsigned long __calculate_encoder(struct vidc_bus_vote_data *d,
 			ten_bpc_bpp_factor));
 
 	ddr.original_read = fp_div(fp_mult(FP(1, 50, 100), dpb_bw_for_1x),
-		input_compression_factor);
+		original_compression_factor);
 
 	ddr.original_write = FP_ZERO;
 
@@ -918,7 +918,7 @@ static int __get_target_freq(struct devfreq *dev, unsigned long *freq)
 		goto exit;
 
 	for (c = 0; c < vidc_data->data_count; ++c) {
-		if (vidc_data->data->power_mode == VIDC_POWER_TURBO) {
+		if (vidc_data->data[c].power_mode == VIDC_POWER_TURBO) {
 			ab_kbps = INT_MAX;
 			goto exit;
 		}
