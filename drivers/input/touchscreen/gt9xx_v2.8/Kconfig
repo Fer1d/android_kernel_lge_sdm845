@@ -1,17 +1,6 @@
 #
 # Goodix GT9xx Touchscreen driver
 #
-config TOUCHSCREEN_GT9XX_v28
-	bool "Goodix touchpanel GT9xx series"
-	depends on I2C
-	help
-	  Enable this for support Goodix GT9xx_v28 driver.
-
-	  Say Y here if you have a Goodix GT9xx touchscreen
-	  controller.
-
-          If unsure, say N.
-
 config TOUCHSCREEN_GT9XX_UPDATE
 	tristate "Goodix GT9xx touch controller auto update support"
 	depends on TOUCHSCREEN_GT9XX_v28
